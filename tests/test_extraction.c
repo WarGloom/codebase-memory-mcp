@@ -10335,12 +10335,101 @@ TEST(extract_rust_generic_impl_call_scope_matches_def) {
     PASS();
 }
 
-/* Languages OUTSIDE the is_method flag set (Perl, Python, TS/JS/TSX and Go set
- * it) must be unaffected: a Rust method call never sets is_method. */
-TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
-    /* Rust is flag-exempt: only Perl, Python, TS/JS and Go set is_method.
-     * Guards the blast radius of the receiver-aware flags for every other
-     * language. */
+/* Rust generic_function nodes wrap the ordinary callee in a `function` field.
+ * Every kind of explicit generic argument must leave the same callee spelling
+ * as the corresponding non-generic call: type, lifetime, const literal, and a
+ * named const argument must not make the call disappear. */
+TEST(extract_rust_generic_call_callee_matches_plain_call) {
+    CBMFileResult *r = extract("struct Item;\n"
+                               "mod path { fn f<'a, T, const N: usize>() {} }\n"
+                               "fn f<'a, T, const N: usize>() {}\n"
+                               "fn caller<'a, const V: usize>() {\n"
+                               "    path::f();\n"
+                               "    path::f::<Item>();\n"
+                               "    path::f::<'a>();\n"
+                               "    path::f::<2>();\n"
+                               "    path::f::<V>();\n"
+                               "    f();\n"
+                               "    f::<Item>();\n"
+                               "    f::<'a>();\n"
+                               "    f::<2>();\n"
+                               "    f::<V>();\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/lib.rs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_exact(r, "path::f"), 5);
+    ASSERT_EQ(count_calls_exact(r, "f"), 5);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A multiline generic member chain has two call sites per caller: the inner
+ * `get::<ClassicSysEnter>()` and the outer `or_count(...)`. Keep the census
+ * per caller so a global count cannot hide one site being dropped or the same
+ * site being duplicated by the walk. */
+TEST(extract_rust_multiline_generic_member_chain_every_site) {
+    CBMFileResult *r = extract("struct ClassicSysEnter;\n"
+                               "struct Cells;\n"
+                               "impl Cells {\n"
+                               "    fn get<T>(&self) -> Self { Cells }\n"
+                               "    fn or_count<T, S>(&self, _sink: S) -> Option<T> { None }\n"
+                               "}\n"
+                               "fn first(cells: Cells) {\n"
+                               "    cells\n"
+                               "        .get::<ClassicSysEnter>()\n"
+                               "        .or_count(|| None);\n"
+                               "}\n"
+                               "fn second(cells: Cells) {\n"
+                               "    cells\n"
+                               "        .get::<ClassicSysEnter>()\n"
+                               "        .or_count(|| None);\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/cells.rs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int first_calls = 0;
+    int second_calls = 0;
+    int first_gets = 0;
+    int second_gets = 0;
+    int first_or_counts = 0;
+    int second_or_counts = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (!c->enclosing_func_qn) {
+            continue;
+        }
+        if (strstr(c->enclosing_func_qn, ".first") != NULL) {
+            first_calls++;
+            if (c->callee_name && strstr(c->callee_name, ".get") != NULL &&
+                strstr(c->callee_name, "or_count") == NULL) {
+                first_gets++;
+            }
+            if (c->callee_name && strstr(c->callee_name, "or_count") != NULL) {
+                first_or_counts++;
+            }
+        } else if (strstr(c->enclosing_func_qn, ".second") != NULL) {
+            second_calls++;
+            if (c->callee_name && strstr(c->callee_name, ".get") != NULL &&
+                strstr(c->callee_name, "or_count") == NULL) {
+                second_gets++;
+            }
+            if (c->callee_name && strstr(c->callee_name, "or_count") != NULL) {
+                second_or_counts++;
+            }
+        }
+    }
+    ASSERT_EQ(first_calls, 2);
+    ASSERT_EQ(second_calls, 2);
+    ASSERT_EQ(first_gets, 1);
+    ASSERT_EQ(second_gets, 1);
+    ASSERT_EQ(first_or_counts, 1);
+    ASSERT_EQ(second_or_counts, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_rust_member_call_flags_is_method) {
     CBMFileResult *r = extract("fn run(o: Obj) {\n"
                                "    o.commit();\n"
                                "    helper();\n"
@@ -10348,9 +10437,9 @@ TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
                                CBM_LANG_RUST, "t", "x.rs");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    for (int i = 0; i < r->calls.count; i++) {
-        ASSERT_FALSE(r->calls.items[i].is_method);
-    }
+    ASSERT_EQ(r->calls.count, 2);
+    ASSERT_TRUE(r->calls.items[0].is_method);
+    ASSERT_FALSE(r->calls.items[1].is_method);
     cbm_free_result(r);
     PASS();
 }
@@ -17022,7 +17111,9 @@ SUITE(extraction) {
     RUN_TEST(extract_perl_builtin_call_is_function_not_method);
     RUN_TEST(extract_perl_method_call_flags_is_method);
     RUN_TEST(extract_rust_generic_impl_call_scope_matches_def);
-    RUN_TEST(extract_flag_exempt_method_call_not_flagged_is_method);
+    RUN_TEST(extract_rust_generic_call_callee_matches_plain_call);
+    RUN_TEST(extract_rust_multiline_generic_member_chain_every_site);
+    RUN_TEST(extract_rust_member_call_flags_is_method);
     RUN_TEST(extract_python_member_call_flags_is_method);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);

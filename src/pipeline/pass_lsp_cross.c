@@ -43,6 +43,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -81,7 +82,7 @@ static bool pxc_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
 }
 
-/* Slurp a file into a malloc'd, NUL-terminated buffer. Mirrors the
+/* Slurp a file into a NUL-terminated CBM_MEM_CLASS_EXTRACT buffer. Mirrors the
  * read_file helper in pass_calls.c / pass_parallel.c (kept local so the
  * pipeline doesn't grow a public read-file API just for this pass). */
 static char *pxc_read_file(const char *path, int *out_len) {
@@ -97,7 +98,7 @@ static char *pxc_read_file(const char *path, int *out_len) {
     }
     /* +pad: tree-sitter lexer lookahead reads past EOF; keep it in-bounds */
     enum { CBM_TS_LOOKAHEAD_PAD = 16 };
-    char *buf = (char *)malloc((size_t)size + CBM_TS_LOOKAHEAD_PAD);
+    char *buf = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + CBM_TS_LOOKAHEAD_PAD);
     if (!buf) {
         (void)fclose(f);
         return NULL;
@@ -392,6 +393,7 @@ static bool pxc_base_strategy_is_weak(const char *strategy) {
  * path) keeps every base at its raw spelling. */
 typedef struct {
     const cbm_registry_t *reg;
+    const cbm_pipeline_ctx_t *pipeline;
     const char **imp_keys;
     const char **imp_vals;
     int imp_count;
@@ -885,6 +887,8 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
          * still on hand.  Do not reconstruct it later from leaf names. */
         dst->trait_qn = src->impl_trait ? cbm_arena_strdup(arena, src->impl_trait) : NULL;
         dst->is_abstract = src->is_abstract;
+        dst->rust_constructor_qns =
+            facts ? cbm_arena_strdup(arena, facts->rust_constructor_qns) : NULL;
     }
     if (lang == CBM_LANG_PHP) {
         /* A method without a body: a trait's is a requirement to the member
@@ -1124,13 +1128,37 @@ static void pxc_apply_type_facts(CBMArena *arena, const CBMFileResult *fr, CBMLS
     cbm_ht_free(by_qn);
 }
 
+/* Expand a trait import in the declaring file before registry construction.
+ * The persisted definition surface keeps this source-level spelling so the
+ * live and rehydrated registries can resolve it against the same Cargo graph. */
+static const char *pxc_rust_impl_trait(CBMArena *arena, const CBMImportArray *imports,
+                                       const char *spelling) {
+    if (!spelling) {
+        return NULL;
+    }
+    const char *suffix = strstr(spelling, "::");
+    size_t head_length = suffix ? (size_t)(suffix - spelling) : strlen(spelling);
+    const char *path = NULL;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *row = &imports->items[i];
+        if (row->local_name && row->module_path && strlen(row->local_name) == head_length &&
+            memcmp(row->local_name, spelling, head_length) == 0) {
+            if (path && strcmp(path, row->module_path) != 0) {
+                return spelling;
+            }
+            path = row->module_path;
+        }
+    }
+    return path ? cbm_arena_sprintf(arena, "%s%s", path, suffix ? suffix : "") : spelling;
+}
+
 /* Carry one Rust type-level impl independently of any method definition.
  * `impl Trait for Type {}` is semantically meaningful even when the block is
  * empty (the trait may provide defaults), so attaching the relation only to
  * concrete method records is lossy. */
 static int pxc_build_rust_impl_relation(CBMArena *arena, const CBMImplTrait *impl,
-                                        const char *project_name, const char *rel_path,
-                                        const char *module_qn, CBMLSPDef *dst) {
+                                        const CBMImportArray *imports, const char *module_qn,
+                                        CBMLSPDef *dst) {
     if (!arena || !impl || !impl->trait_name || !impl->struct_name || !impl->struct_qn) {
         return -1;
     }
@@ -1141,7 +1169,7 @@ static int pxc_build_rust_impl_relation(CBMArena *arena, const CBMImplTrait *imp
     dst->label = "RustImpl";
     dst->receiver_type = receiver_qn;
     dst->def_module_qn = module_qn;
-    dst->trait_qn = cbm_arena_strdup(arena, impl->trait_name); /* raw; canonicalized later */
+    dst->trait_qn = cbm_arena_strdup(arena, pxc_rust_impl_trait(arena, imports, impl->trait_name));
     dst->lang = CBM_LANG_RUST;
     dst->is_rust_impl_relation = true;
     return 0;
@@ -1462,6 +1490,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
          * pipeline context (the surface-probe path passes NULL and keeps the
          * raw spelling). */
         pxc_base_scope_t bs = {.imports = &fr->imports,
+                               .pipeline = ctx,
                                .project_name = project_name,
                                .rel = files[fi].rel_path,
                                .lang = files[fi].language};
@@ -1503,10 +1532,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
         /* Go generic types and Python class bodies (CBMDefTypeFacts). */
         pxc_apply_type_facts(arena, fr, defs, file_start, idx, files[fi].language);
         if (files[fi].language == CBM_LANG_RUST) {
+            for (int di = file_start; di < idx; di++) {
+                defs[di].trait_qn = pxc_rust_impl_trait(arena, &fr->imports, defs[di].trait_qn);
+            }
             for (int ii = 0; ii < fr->impl_traits.count; ii++) {
-                if (pxc_build_rust_impl_relation(arena, &fr->impl_traits.items[ii], project_name,
-                                                 files[fi].rel_path, def_modules[fi],
-                                                 &defs[idx]) == 0) {
+                if (pxc_build_rust_impl_relation(arena, &fr->impl_traits.items[ii], &fr->imports,
+                                                 def_modules[fi], &defs[idx]) == 0) {
                     idx++;
                 }
             }
@@ -1700,6 +1731,86 @@ bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
     return false;
 }
 
+/* Workspace crate roots for the Rust resolver: a fully-qualified path
+ * (`other_crate::module::Type`) names no `use` local, so the per-file import
+ * map never carried the crate head and the resolver fell through to a
+ * canonical QN no def matches. Inject one row per indexed workspace crate —
+ * both spellings, since Cargo names spell '-' where Rust paths spell '_' —
+ * mapping the crate name to its root module QN (the lib.rs directory). The
+ * resolver's use-splice then builds `<root>.module.Type`, and the type
+ * resolver's re-export hop reaches items the module re-exports. */
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const char *project;
+    const char **keys;
+    const char **vals;
+    int count;
+    int cap;
+} pxc_rust_crate_rows_t;
+
+/* The hash-table iterator also supports callbacks that mutate values, so its
+ * callback ABI takes void * even though this reader treats each QN as const. */
+// cppcheck-suppress constParameterCallback
+static void pxc_rust_crate_root_row(const char *key, void *value, void *userdata) {
+    pxc_rust_crate_rows_t *rows = (pxc_rust_crate_rows_t *)userdata;
+    const char *qn = (const char *)value;
+    if (!key || !key[0] || !qn || rows->count + PAIR_LEN > rows->cap) {
+        return;
+    }
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(rows->gbuf, qn);
+    const char *fp = n ? n->file_path : NULL;
+    size_t fl = fp ? strlen(fp) : 0;
+    /* Only an indexed lib.rs proves a Rust crate root (pkgmap also holds
+     * npm/Go/PHP packages). */
+    if (fl < sizeof("lib.rs") - SKIP_ONE ||
+        strcmp(fp + fl - (sizeof("lib.rs") - SKIP_ONE), "lib.rs") != 0 ||
+        (fl > sizeof("lib.rs") - SKIP_ONE &&
+         fp[fl - (sizeof("lib.rs") - SKIP_ONE) - SKIP_ONE] != '/')) {
+        return;
+    }
+    char *under = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
+    if (!under) {
+        return;
+    }
+    for (char *c = under; *c; c++) {
+        if (*c == '-') {
+            *c = '_';
+        }
+    }
+
+    char *dir = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, fp);
+    if (!dir) {
+        cbm_free(CBM_MEM_CLASS_OTHER, under);
+        return;
+    }
+    dir[fl - (sizeof("lib.rs") - SKIP_ONE)] = '\0';
+    if (dir[0] && dir[strlen(dir) - SKIP_ONE] == '/') {
+        dir[strlen(dir) - SKIP_ONE] = '\0';
+    }
+    char *root_qn = cbm_pipeline_fqn_folder(rows->project, dir);
+    cbm_free(CBM_MEM_CLASS_OTHER, dir);
+    if (!root_qn) {
+        cbm_free(CBM_MEM_CLASS_OTHER, under);
+        return;
+    }
+    /* Underscore spelling (Rust paths) plus the dashed Cargo spelling. */
+    rows->keys[rows->count] = under;
+    rows->vals[rows->count] = root_qn;
+    rows->count++;
+    if (strcmp(under, key) != 0) {
+        char *dashed = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
+        char *root_copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, root_qn);
+        if (dashed && root_copy) {
+            rows->keys[rows->count] = dashed;
+            rows->vals[rows->count] = root_copy;
+            rows->count++;
+        } else {
+            cbm_free(CBM_MEM_CLASS_OTHER, dashed);
+            cbm_free(CBM_MEM_CLASS_OTHER, root_copy);
+        }
+    }
+}
+
 int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name,
                                 const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
                                 bool include_type_only, const char ***out_keys,
@@ -1729,10 +1840,16 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         cbm_pipeline_php_vendor_names_build(gbuf, project_name, rel_path, result, &php_bindings);
     bool authoritative_empty = php_bindings.targets != NULL;
     cbm_pipeline_php_vendor_names_free(&php_bindings);
-    if (edge_count == 0 && metadata_count == 0 && !authoritative_empty)
+    const CBMCargoManifest *cargo = cbm_pxc_get_rust_manifest();
+    CBMHashTable *rust_pkgmap =
+        lang == CBM_LANG_RUST && (!cargo || !cargo->graph) ? cbm_pipeline_get_pkgmap() : NULL;
+    if (edge_count == 0 && metadata_count == 0 && !authoritative_empty && !rust_pkgmap)
         return 0;
 
     size_t capacity = (size_t)edge_count + (size_t)metadata_count;
+    if (rust_pkgmap) {
+        capacity += (size_t)cbm_ht_count(rust_pkgmap) * PAIR_LEN;
+    }
     if (capacity == 0)
         capacity = 1;
     const char **keys = (const char **)calloc(capacity, sizeof(const char *));
@@ -1803,6 +1920,16 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         keys[count] = local;
         vals[count] = value;
         count++;
+    }
+    if (rust_pkgmap) {
+        pxc_rust_crate_rows_t rows = {.gbuf = gbuf,
+                                      .project = project_name,
+                                      .keys = keys,
+                                      .vals = vals,
+                                      .count = count,
+                                      .cap = (int)capacity};
+        cbm_ht_foreach(rust_pkgmap, pxc_rust_crate_root_row, &rows);
+        count = rows.count;
     }
     *out_keys = keys;
     *out_vals = vals;
@@ -1960,6 +2087,7 @@ static void pxc_supersede_occurrence(CBMArena *dst_arena, CBMResolvedCallArray *
         dst->site_start_byte = src->site_start_byte;
         dst->site_end_byte = src->site_end_byte;
         dst->source_origin = src->source_origin;
+        cbm_resolvedcall_copy_diagnostics(dst_arena, dst, src);
     }
     dst_calls->count = kept;
 }
@@ -2026,6 +2154,59 @@ static void pxc_drop_superseded_kt_any(CBMArena *keys, CBMResolvedCallArray *dst
     cbm_ht_free(resolved);
 }
 
+static bool pxc_is_rust_name_call(const CBMResolvedCall *call) {
+    return call->strategy && strcmp(call->strategy, "lsp_trait_name") == 0;
+}
+
+enum { PXC_RUST_CROSS_SITE = 1, PXC_RUST_TYPED_SITE = 2 };
+
+/* A cross-file Rust verdict supersedes the local unresolved row at that
+ * parser site, even when its display spelling changed. Keep existing typed
+ * resolutions ahead of the name-only fallback. */
+static void pxc_prepare_rust_occurrences(CBMArena *keys, CBMHashTable *seen,
+                                         CBMResolvedCallArray *dst_calls,
+                                         const CBMResolvedCallArray *src_out) {
+    if (!seen) {
+        return;
+    }
+    bool have_rust = false;
+    for (int i = 0; i < src_out->count; i++) {
+        const CBMResolvedCall *src = &src_out->items[i];
+        if (src->caller_qn && (src->classification || pxc_is_rust_name_call(src)) &&
+            src->site_end_byte > src->site_start_byte) {
+            char *key = pxc_occurrence_key(keys, src);
+            if (key && !cbm_ht_get(seen, key)) {
+                cbm_ht_set(seen, key, (void *)(uintptr_t)PXC_RUST_CROSS_SITE);
+                have_rust = true;
+            }
+        }
+    }
+    if (!have_rust) {
+        return;
+    }
+    int kept = 0;
+    for (int i = 0; i < dst_calls->count; i++) {
+        const CBMResolvedCall *old = &dst_calls->items[i];
+        char *key = old->caller_qn && old->site_end_byte > old->site_start_byte
+                        ? pxc_occurrence_key(keys, old)
+                        : NULL;
+        const char *stored = key ? cbm_ht_get_key(seen, key) : NULL;
+        if (stored) {
+            if (old->confidence < CBM_LSP_CONFIDENCE_FLOOR || old->classification) {
+                continue;
+            }
+            if (!pxc_is_rust_name_call(old)) {
+                cbm_ht_set(seen, stored, (void *)(uintptr_t)PXC_RUST_TYPED_SITE);
+            }
+        }
+        if (kept != i) {
+            dst_calls->items[kept] = *old;
+        }
+        kept++;
+    }
+    dst_calls->count = kept;
+}
+
 static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_calls,
                                const CBMResolvedCallArray *src_out) {
     if (!dst_calls || !src_out)
@@ -2054,6 +2235,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         pxc_supersede_occurrence(dst_arena, dst_calls, src);
     }
     pxc_drop_superseded_kt_any(&keys, dst_calls, src_out);
+    pxc_prepare_rust_occurrences(&keys, seen, dst_calls, src_out);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
@@ -2076,6 +2258,12 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         const CBMResolvedCall *src = &src_out->items[j];
         if (!src->caller_qn || !src->callee_qn)
             continue;
+        if (pxc_is_rust_name_call(src) && src->site_end_byte > src->site_start_byte) {
+            char *site = pxc_occurrence_key(&keys, src);
+            if (site && (uintptr_t)cbm_ht_get(seen, site) == PXC_RUST_TYPED_SITE) {
+                continue;
+            }
+        }
         char *k = cbm_arena_sprintf(&keys, "%u\x1f%s\x1f%s\x1f%u:%u\x1f%u", (unsigned)src->kind,
                                     src->caller_qn, src->callee_qn, src->site_start_byte,
                                     src->site_end_byte, (unsigned)src->source_origin);
@@ -2092,6 +2280,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
                 dst->site_start_byte = src->site_start_byte;
                 dst->site_end_byte = src->site_end_byte;
                 dst->source_origin = src->source_origin;
+                cbm_resolvedcall_copy_diagnostics(dst_arena, dst, src);
             }
             continue;
         }
@@ -2101,6 +2290,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         dst.strategy = src->strategy ? cbm_arena_strdup(dst_arena, src->strategy) : NULL;
         dst.confidence = src->confidence;
         dst.reason = src->reason ? cbm_arena_strdup(dst_arena, src->reason) : NULL;
+        cbm_resolvedcall_copy_diagnostics(dst_arena, &dst, src);
         dst.kind = src->kind;
         dst.site_start_byte = src->site_start_byte;
         dst.site_end_byte = src->site_end_byte;
@@ -2209,6 +2399,40 @@ const struct CBMCargoManifest *cbm_pxc_get_rust_manifest(void) {
     return g_pxc_rust_manifest;
 }
 
+bool cbm_pxc_rust_target_allowed(CBMLanguage lang, const char *module_qn,
+                                 const cbm_gbuf_node_t *target) {
+    return lang != CBM_LANG_RUST || !target ||
+           cbm_cargo_qn_reachable(g_pxc_rust_manifest, module_qn, target->qualified_name);
+}
+
+void cbm_pxc_rust_link_methods(cbm_pipeline_ctx_t *ctx, const CBMTypeRegistry *registry,
+                               const CBMCargoManifest *manifest) {
+    for (int i = 0; registry && i < registry->func_count; i++) {
+        const CBMRegisteredFunc *impl = &registry->funcs[i];
+        if (!impl->impl_trait_qn || !impl->qualified_name || !impl->short_name) {
+            continue;
+        }
+        const cbm_gbuf_node_t *source = cbm_gbuf_find_by_qn(ctx->gbuf, impl->qualified_name);
+        if (!source) {
+            continue;
+        }
+        CBMMethodIter methods;
+        cbm_registry_methods(registry, impl->impl_trait_qn, impl->short_name, &methods);
+        for (int j; (j = cbm_method_iter_next(&methods)) >= 0;) {
+            const CBMRegisteredFunc *decl = &registry->funcs[j];
+            if ((decl->flags & CBM_FUNC_FLAG_RUST_TRAIT_IMPL) != 0 ||
+                !cbm_cargo_qn_reachable(manifest, impl->qualified_name, decl->qualified_name)) {
+                continue;
+            }
+            const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(ctx->gbuf, decl->qualified_name);
+            if (target && source->id != target->id) {
+                cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "OVERRIDE",
+                                     "{\"kind\":\"rust_trait\"}");
+            }
+        }
+    }
+}
+
 /* Convert a CBMLSPDef array (the pipeline's lingua franca, go_lsp.h:73)
  * into a CBMRustLSPDef array (rust_lsp.h) inside `arena`. The two structs
  * have similar fields but different layouts; CBMLSPDef adds
@@ -2242,6 +2466,7 @@ static CBMRustLSPDef *pxc_lspdefs_to_rust(CBMArena *arena, const CBMLSPDef *defs
         out[n].signature_param_types = defs[i].signature_param_types;
         out[n].signature_param_count = defs[i].signature_param_count;
         out[n].trait_qn = defs[i].trait_qn;
+        out[n].constructor_qns = defs[i].rust_constructor_qns;
         out[n].is_interface = defs[i].is_interface;
         out[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;
         out[n].is_abstract = defs[i].is_abstract;
@@ -2542,7 +2767,7 @@ static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 static bool pxc_rust_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_rust_lsp_cross_with_registry(
-        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
+        w->scratch, f->source, f->source_len, f->module_qn, w->shared, f->imp_keys, f->imp_vals,
         f->imp_count, f->result->cached_tree, cbm_pxc_get_rust_manifest(), w->out, w->synthetic);
     return true;
 }
@@ -2663,6 +2888,8 @@ static const pxc_engine_t pxc_engines[] = {
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
      .run_one = pxc_rust_run_defs,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Struct",
      .unfiltered_defs = true},
 };
 
@@ -2774,7 +3001,17 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 !cbm_ht_get(owners, fd->parent_class)) {
                 continue;
             }
-            items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, fd->return_type, 0};
+            const char *type = fd->return_type;
+            if (bs && bs->pipeline && bs->lang == CBM_LANG_RUST && strstr(type, "::") &&
+                strcspn(type, "<&*[() \t\r\n") == strlen(type)) {
+                CBMImport path = {.module_path = type};
+                const cbm_gbuf_node_t *tn = pxc_type_node(cbm_pipeline_resolve_import_node(
+                    bs->pipeline, bs->rel, NULL, CBM_LANG_RUST, &path, NULL, NULL));
+                if (tn && tn->name && strcmp(tn->name, pxc_qn_leaf(type)) == 0) {
+                    type = tn->qualified_name;
+                }
+            }
+            items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, type, 0};
         }
         return n;
     }
@@ -3096,30 +3333,176 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     free(filtered);
 }
 
-/* Parse the project's root Cargo.toml (if present) into `out_m`, using
- * `marena` for the manifest's owned strings. Returns true when a manifest
- * was parsed (a workspace root or any [package]/[dependencies]); false when
- * there is no readable Cargo.toml, leaving *out_m untouched. The resulting
- * manifest feeds cross-CRATE Rust resolution (#56): its [workspace].members
- * map lets `crate_a::foo` route to the member crate's def. */
-bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena,
-                                 CBMCargoManifest *out_m) {
-    if (!ctx || !ctx->repo_path || !marena || !out_m)
-        return false;
-    char path[1024];
-    int n = snprintf(path, sizeof(path), "%s/Cargo.toml", ctx->repo_path);
-    if (n <= 0 || (size_t)n >= sizeof(path))
-        return false;
-    int toml_len = 0;
-    char *toml = pxc_read_file(path, &toml_len);
-    if (!toml || toml_len <= 0) {
-        free(toml);
+static CBMPxcRustManifestStatus pxc_read_cargo_manifest(const cbm_pipeline_ctx_t *ctx,
+                                                        CBMArena *arena, const char *rel_path,
+                                                        CBMCargoManifest *out) {
+    char path[CBM_SZ_4K];
+    int n = snprintf(path, sizeof(path), "%s/%s", ctx->repo_path, rel_path);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    cbm_path_info_t info;
+    int present = cbm_path_info_utf8(path, &info);
+    if (present == CBM_PATH_INFO_ABSENT) {
+        return CBM_PXC_RUST_MANIFEST_ABSENT;
+    }
+    if (present != CBM_PATH_INFO_OK || !info.is_regular || info.is_symlink) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    int length = 0;
+    char *text = pxc_read_file(path, &length);
+    if (!text || length != info.size) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, text);
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    cbm_cargo_parse(arena, text, length, out);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, text);
+    return CBM_PXC_RUST_MANIFEST_READY;
+}
+
+static bool pxc_is_cargo_manifest(const char *rel_path) {
+    const char *slash = rel_path ? strrchr(rel_path, '/') : NULL;
+    const char *leaf = slash ? slash + 1 : rel_path;
+    return leaf && strcmp(leaf, "Cargo.toml") == 0;
+}
+
+static bool pxc_cargo_crate(const cbm_pipeline_ctx_t *ctx, CBMArena *arena, const char *rel_path,
+                            const CBMCargoManifest *manifest, CBMCargoCrate *out) {
+    const char *slash = strrchr(rel_path, '/');
+    const char *directory =
+        slash ? cbm_arena_strndup(arena, rel_path, (size_t)(slash - rel_path)) : "";
+    if (!directory) {
         return false;
     }
+    const char *library = cbm_cargo_resolve_relative(arena, directory, manifest->lib_path);
+    if (!library) {
+        library = cbm_cargo_resolve_relative(arena, directory, "src/lib.rs");
+    }
+    if (!library) {
+        return false;
+    }
+    slash = strrchr(library, '/');
+    const char *src = slash ? cbm_arena_strndup(arena, library, (size_t)(slash - library)) : "";
+    if (!src) {
+        return false;
+    }
+    char *qn = cbm_pipeline_fqn_folder(ctx->project_name, directory);
+    char *source_qn = cbm_pipeline_fqn_folder(ctx->project_name, src);
+    *out = (CBMCargoCrate){.directory = directory,
+                           .qn = cbm_arena_strdup(arena, qn),
+                           .source_qn = cbm_arena_strdup(arena, source_qn),
+                           .manifest = manifest};
+    free(qn);
+    free(source_qn);
+    return out->qn && out->source_qn;
+}
+
+static int pxc_cargo_path_cmp(const void *left, const void *right) {
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+/* Direct passes receive discovery before File nodes may exist. Incremental
+ * passes receive a subset, so also use File nodes for unchanged manifests. */
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest_for_files(const cbm_pipeline_ctx_t *ctx,
+                                                               const cbm_file_info_t *files,
+                                                               int file_count, CBMArena *marena,
+                                                               CBMCargoManifest *out_m) {
+    if (!ctx || !ctx->repo_path || !ctx->project_name || !marena || !out_m || file_count < 0 ||
+        (file_count && !files)) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
     memset(out_m, 0, sizeof(*out_m));
-    cbm_cargo_parse(marena, toml, toml_len, out_m);
-    free(toml); /* cargo parser copies into marena */
-    return true;
+    CBMPxcRustManifestStatus root = pxc_read_cargo_manifest(ctx, marena, "Cargo.toml", out_m);
+    if (root == CBM_PXC_RUST_MANIFEST_ERROR) {
+        return root;
+    }
+    bool have_root = root == CBM_PXC_RUST_MANIFEST_READY;
+    const cbm_gbuf_node_t **nodes = NULL;
+    int node_count = 0;
+    if (cbm_gbuf_find_by_label(ctx->gbuf, "File", &nodes, &node_count) != 0) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    size_t node_limit = (size_t)node_count;
+    size_t input_count = node_limit + (size_t)file_count;
+    size_t path_count = 0;
+    for (size_t i = 0; i < input_count; i++) {
+        const char *rel = i < node_limit ? nodes[i]->file_path : files[i - node_limit].rel_path;
+        if (!pxc_is_cargo_manifest(rel)) {
+            continue;
+        }
+        if (strcmp(rel, "Cargo.toml") == 0) {
+            if (!have_root) {
+                return CBM_PXC_RUST_MANIFEST_ERROR;
+            }
+        } else {
+            path_count++;
+        }
+    }
+    if (!path_count && !have_root) {
+        return CBM_PXC_RUST_MANIFEST_ABSENT;
+    }
+    const char **paths = NULL;
+    size_t distinct = 0;
+    if (path_count) {
+        if (path_count > SIZE_MAX / sizeof(*paths)) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        paths = cbm_arena_alloc(marena, path_count * sizeof(*paths));
+        if (!paths) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        size_t next = 0;
+        for (size_t i = 0; i < input_count; i++) {
+            const char *rel = i < node_limit ? nodes[i]->file_path : files[i - node_limit].rel_path;
+            if (pxc_is_cargo_manifest(rel) && strcmp(rel, "Cargo.toml") != 0) {
+                paths[next++] = rel;
+            }
+        }
+        qsort(paths, path_count, sizeof(*paths), pxc_cargo_path_cmp);
+        for (size_t i = 0; i < path_count; i++) {
+            if (distinct == 0 || strcmp(paths[i], paths[distinct - 1]) != 0) {
+                paths[distinct++] = paths[i];
+            }
+        }
+    }
+    size_t capacity = distinct + have_root;
+    if (capacity > INT_MAX || capacity > SIZE_MAX / sizeof(CBMCargoCrate)) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    CBMCargoCrate *crates = cbm_arena_alloc(marena, capacity * sizeof(*crates));
+    if (!crates) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    int count = 0;
+    if (have_root) {
+        if (!pxc_cargo_crate(ctx, marena, "Cargo.toml", out_m, &crates[count])) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        count++;
+    }
+    for (size_t i = 0; i < distinct; i++) {
+        const char *rel = paths[i];
+        CBMCargoManifest *manifest = cbm_arena_alloc(marena, sizeof(*manifest));
+        if (!manifest ||
+            pxc_read_cargo_manifest(ctx, marena, rel, manifest) != CBM_PXC_RUST_MANIFEST_READY) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        if (!manifest->package_name && !manifest->is_workspace_root) {
+            continue;
+        }
+        if (!pxc_cargo_crate(ctx, marena, rel, manifest, &crates[count])) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        count++;
+    }
+    return cbm_cargo_build_graph(marena, out_m, ctx->project_name, crates, count)
+               ? CBM_PXC_RUST_MANIFEST_READY
+               : CBM_PXC_RUST_MANIFEST_ERROR;
+}
+
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx,
+                                                     CBMArena *marena, CBMCargoManifest *out_m) {
+    return cbm_pxc_build_rust_manifest_for_files(ctx, NULL, 0, marena, out_m);
 }
 
 int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -3159,11 +3542,16 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
     }
     CBMArena cargo_arena;
     CBMCargoManifest cargo_manifest;
-    bool have_manifest = false;
     if (have_rust) {
         cbm_arena_init(&cargo_arena);
-        have_manifest = cbm_pxc_build_rust_manifest(ctx, &cargo_arena, &cargo_manifest);
-        cbm_pxc_set_rust_manifest(have_manifest ? &cargo_manifest : NULL);
+        CBMPxcRustManifestStatus cargo = cbm_pxc_build_rust_manifest_for_files(
+            ctx, files, file_count, &cargo_arena, &cargo_manifest);
+        if (cargo == CBM_PXC_RUST_MANIFEST_ERROR) {
+            cbm_arena_destroy(&cargo_arena);
+            cbm_log_error("pass.err", "pass", "lsp_cross", "phase", "rust_manifest");
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        cbm_pxc_set_rust_manifest(cargo == CBM_PXC_RUST_MANIFEST_READY ? &cargo_manifest : NULL);
     }
 
     /* Per-file module QN cache so we don't recompute it once per def + once
@@ -3245,6 +3633,13 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
             ctx->seq_cross_arena_live = true;
         }
         cbm_pxc_build_cross_registries(xa, all_defs, def_count, &cross_registries);
+        if (have_rust) {
+            int engine = cbm_pxc_engine_of_lang(CBM_LANG_RUST);
+            cross_registries.by_engine[engine] = cbm_rust_build_cross_registry_with_manifest(
+                xa, all_defs, def_count, cbm_pxc_get_rust_manifest());
+            cbm_pxc_rust_link_methods(ctx, cross_registries.by_engine[engine],
+                                      cbm_pxc_get_rust_manifest());
+        }
     }
 
     int processed = 0;
@@ -3272,7 +3667,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         int source_len = 0;
         char *source = pxc_read_file(files[i].path, &source_len);
         if (!source || source_len <= 0) {
-            free(source);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, source);
             if (cache[i]->has_test_definition_owners) {
                 cbm_pipeline_test_owner_error(cache[i]);
                 (void)cbm_pipeline_test_result_ok(ctx, cache[i]);
@@ -3288,7 +3683,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
 
         if (!def_modules[i] && cache[i]->has_test_definition_owners) {
-            free(source);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, source);
             cbm_pipeline_test_owner_error(cache[i]);
             (void)cbm_pipeline_test_result_ok(ctx, cache[i]);
             break;
@@ -3323,7 +3718,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         processed++;
 
         cbm_pxc_free_import_map(imp_keys, imp_vals, imp_count);
-        free(source);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
         if (!cbm_pipeline_test_result_ok(ctx, cache[i])) {
             break;
         }
@@ -3346,8 +3741,6 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         cbm_pxc_set_rust_manifest(NULL);
         cbm_arena_destroy(&cargo_arena);
     }
-    (void)have_manifest;
-
     cbm_log_info("pass.done", "pass", "lsp_cross", "files_processed", itoa_buf(processed),
                  "files_skipped_no_lsp", itoa_buf(skipped_no_lsp), "files_skipped_no_source",
                  itoa_buf(skipped_no_source), "defs_total", itoa_buf(def_count), "lsp_calls",

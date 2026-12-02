@@ -1428,12 +1428,10 @@ TEST(mcp_metadata_byte_budget) {
 
     char *json = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(json);
-    /* Seed discovery and independent pagination have a reviewed budget:
-     * 21 KiB overall (raised from 20 KiB for the infra filters and the
-     * topology/deploy/run trace modes: one usage hint per mode keeps them
-     * findable); only detect_changes may exceed the 3200-byte per-tool
-     * ceiling, with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), 21 * 1024);
+    /* Budget for all current tool schemas, including the inbound filters
+     * and unresolved caller paging. detect_changes has a 4096-byte allowance
+     * within the aggregate ceiling. */
+    ASSERT_LT((int)strlen(json), 23 * 1024);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -2934,6 +2932,138 @@ TEST(tool_search_graph_basic) {
                                    "\"arguments\":{\"label\":\"Function\",\"limit\":10}}}");
     ASSERT_NOT_NULL(resp);
     ASSERT_NOT_NULL(strstr(resp, "\"result\""));
+    free(resp);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* search_graph's inbound-degree filter: max_in_degree=0 with degree_types
+ * selects caller-less symbols regardless of outbound degree, and
+ * exclude_test_callers drops edges from is_test nodes. The scoping options
+ * require an in-degree filter and validated type names. */
+TEST(tool_search_graph_in_degree_filter) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "indeg-proj";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, "/tmp/indeg"), CBM_STORE_OK);
+
+    const struct {
+        const char *name;
+        const char *props;
+    } nodes[] = {
+        {"target", "{\"is_test\":false}"},
+        {"target2", "{\"is_test\":false}"},
+        {"isolated", "{\"is_test\":false}"},
+        {"prod_caller", "{\"is_test\":false}"},
+        {"test_caller", "{\"test_role\":\"helper\"}"},
+    };
+    int64_t ids[5];
+    for (int i = 0; i < 5; i++) {
+        char qn[128];
+        snprintf(qn, sizeof(qn), "%s.%s", proj, nodes[i].name);
+        cbm_node_t n = {.project = proj,
+                        .label = "Function",
+                        .name = nodes[i].name,
+                        .qualified_name = qn,
+                        .file_path = "src/lib.rs",
+                        .start_line = 1,
+                        .end_line = 5,
+                        .properties_json = nodes[i].props};
+        ids[i] = cbm_store_upsert_node(st, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    cbm_edge_t e1 = {.project = proj, .source_id = ids[3], .target_id = ids[0], .type = "CALLS"};
+    cbm_edge_t e2 = {.project = proj, .source_id = ids[4], .target_id = ids[1], .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(st, &e1), 0);
+    ASSERT_GT(cbm_store_insert_edge(st, &e2), 0);
+
+    /* target has a production caller; target2's only caller is test code. */
+    char *resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"indeg-proj\",\"label\":\"Function\",\"max_in_degree\":0,"
+        "\"degree_types\":[\"CALLS\"],\"format\":\"json\",\"limit\":50}");
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"total\":3"));
+    ASSERT_NOT_NULL(strstr(inner, "isolated"));
+    ASSERT_NULL(strstr(inner, "target2"));
+    free(inner);
+    free(resp);
+
+    /* Excluding test callers makes target2 caller-less too. */
+    resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"indeg-proj\",\"label\":\"Function\",\"max_in_degree\":0,"
+        "\"degree_types\":[\"CALLS\"],\"exclude_test_callers\":true,"
+        "\"format\":\"json\",\"limit\":50}");
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"total\":4"));
+    ASSERT_NOT_NULL(strstr(inner, "target2"));
+    ASSERT_NULL(strstr(inner, "\"target\""));
+    free(inner);
+    free(resp);
+
+    /* Page a scoped inbound search. The fully isolated result is first. */
+    resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"indeg-proj\",\"label\":\"Function\",\"max_in_degree\":0,"
+        "\"relationship\":\"CALLS\",\"format\":\"json\",\"limit\":1}");
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"total\":3"));
+    ASSERT_NOT_NULL(strstr(inner, "\"has_more\":true"));
+    ASSERT_NOT_NULL(strstr(inner, "isolated"));
+    ASSERT_NULL(strstr(inner, "prod_caller"));
+    free(inner);
+    free(resp);
+
+    resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"indeg-proj\",\"label\":\"Function\",\"max_in_degree\":0,"
+        "\"relationship\":\"CALLS\",\"format\":\"json\",\"limit\":1,\"offset\":1}");
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"total\":3"));
+    ASSERT_NOT_NULL(strstr(inner, "prod_caller"));
+    ASSERT_NULL(strstr(inner, "isolated"));
+    free(inner);
+    free(resp);
+
+    /* Scoping options without an in-degree filter are a parameter error. */
+    resp = cbm_mcp_handle_tool(srv, "search_graph",
+                               "{\"project\":\"indeg-proj\",\"degree_types\":[\"CALLS\"]}");
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "max_in_degree"));
+    free(inner);
+    free(resp);
+
+    const char *bad_types[] = {"[\"calls\"]", "[3]", "\"CALLS\"", "[\"\"]",
+                               "[\"A\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\",\"H\",\"I\"]"};
+    for (size_t i = 0; i < sizeof(bad_types) / sizeof(bad_types[0]); i++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"indeg-proj\",\"max_in_degree\":0,\"degree_types\":%s}",
+                 bad_types[i]);
+        resp = cbm_mcp_handle_tool(srv, "search_graph", args);
+        inner = extract_text_content(resp);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NOT_NULL(strstr(inner, "uppercase"));
+        free(inner);
+        free(resp);
+    }
+
+    resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"indeg-proj\",\"max_in_degree\":0,\"query\":\"target\"}");
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "require structural search"));
+    free(inner);
     free(resp);
 
     cbm_mcp_server_free(srv);
@@ -8643,8 +8773,227 @@ TEST(tool_index_status_freshness_sample_cap_truncates) {
     PASS();
 }
 
-/* #2816: stored recursion must remain visible even when the CALLS graph has
- * no self-edges. Removing metadata emission must fail these assertions. */
+/* A #[cfg(test)] module can mount #[test] functions in a file the path
+ * heuristic misses. The indexed flag controls both visibility and the test
+ * column, with path matching as a fallback for legacy nodes. */
+TEST(tool_trace_path_node_is_test_flag) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "istrace-proj";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, "/tmp/istrace"), CBM_STORE_OK);
+
+    cbm_node_t target = {.project = proj,
+                         .label = "Function",
+                         .name = "removal_breaks_invalidation",
+                         .qualified_name =
+                             "istrace-proj.abi.src.signal_decision.removal_breaks_invalidation",
+                         .file_path = "abi/src/signal_decision.rs",
+                         .start_line = 10,
+                         .end_line = 20,
+                         .properties_json = "{\"is_test\":false}"};
+    int64_t target_id = cbm_store_upsert_node(st, &target);
+    ASSERT_GT(target_id, 0);
+
+    const struct {
+        const char *name;
+        const char *file;
+        const char *props;
+    } callers[] = {
+        {"invalidation_breaks", "abi/src/signal_decision.rs", "{\"is_test\":false}"},
+        /* The heuristic misses "_tests.rs": the flag must hide it. */
+        {"a_removal_that_fails_for_any_reason_but_absence_breaks_invalidation",
+         "abi/src/signal_decision_tests.rs", "{\"is_test\":true,\"decorators\":[\"#[test]\"]}"},
+        {"role_only_helper", "abi/src/signal_decision.rs", "{\"test_role\":\"helper\"}"},
+        {"legacy_helper", "src/helpers.rs", "{}"},
+        {"legacy_test_helper", "tests/helpers.rs", "{}"},
+        /* Flag wins over a test-looking path: product code stays visible. */
+        {"prod_under_testpath", "src/test_utils/helper.rs", "{\"is_test\":false}"},
+    };
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        char qn[256];
+        snprintf(qn, sizeof(qn), "%s.%s", proj, callers[i].name);
+        cbm_node_t n = {.project = proj,
+                        .label = "Function",
+                        .name = callers[i].name,
+                        .qualified_name = qn,
+                        .file_path = callers[i].file,
+                        .start_line = 1,
+                        .end_line = 5,
+                        .properties_json = callers[i].props};
+        int64_t id = cbm_store_upsert_node(st, &n);
+        ASSERT_GT(id, 0);
+        cbm_edge_t e = {.project = proj, .source_id = id, .target_id = target_id, .type = "CALLS"};
+        ASSERT_GT(cbm_store_insert_edge(st, &e), 0);
+    }
+
+    /* Hidden test callers must not consume the visible page limit. */
+    char *response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"istrace-proj\",\"function_name\":\"removal_breaks_invalidation\","
+        "\"direction\":\"inbound\",\"depth\":1,\"limit\":3}");
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NULL(
+        strstr(inner, "a_removal_that_fails_for_any_reason_but_absence_breaks_invalidation"));
+    ASSERT_NOT_NULL(strstr(inner, "invalidation_breaks"));
+    ASSERT_NOT_NULL(strstr(inner, "legacy_helper"));
+    ASSERT_NOT_NULL(strstr(inner, "prod_under_testpath"));
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 3"));
+    ASSERT_NULL(strstr(inner, "legacy_test_helper"));
+    ASSERT_NULL(strstr(inner, "role_only_helper"));
+    ASSERT_NULL(strstr(inner, "next_cursor"));
+    free(inner);
+    free(response);
+
+    /* include_tests=true: the test column reports the node flag. */
+    response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"istrace-proj\",\"function_name\":\"removal_breaks_invalidation\","
+        "\"direction\":\"inbound\",\"depth\":1,\"include_tests\":true,\"format\":\"json\"}");
+    inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner,
+                           "a_removal_that_fails_for_any_reason_but_absence_breaks_invalidation\","
+                           "1,true"));
+    ASSERT_NOT_NULL(strstr(inner, "invalidation_breaks\",1,false"));
+    ASSERT_NOT_NULL(strstr(inner, "prod_under_testpath\",1,false"));
+    ASSERT_NOT_NULL(strstr(inner, "legacy_test_helper\",1,true"));
+    ASSERT_NOT_NULL(strstr(inner, "role_only_helper\",1,true"));
+    free(inner);
+    free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* "No caller" and "caller unresolved" are different answers: a caller-less
+ * inbound trace reports the unresolved total recorded at index time, and
+ * include_unresolved lists the call sites by method name. */
+TEST(tool_trace_path_unresolved_callers) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "unres-proj";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, "/tmp/unres"), CBM_STORE_OK);
+
+    cbm_node_t target = {.project = proj,
+                         .label = "Method",
+                         .name = "name",
+                         .qualified_name = "unres-proj.abi.src.signal.SignalAllowReason.name",
+                         .file_path = "abi/src/signal.rs",
+                         .start_line = 123,
+                         .end_line = 138,
+                         .properties_json = "{\"is_test\":false}"};
+    int64_t target_id = cbm_store_upsert_node(st, &target);
+    ASSERT_GT(target_id, 0);
+    cbm_node_t caller = {.project = proj,
+                         .label = "Function",
+                         .name = "resolved_caller",
+                         .qualified_name = "unres-proj.abi.src.signal.resolved_caller",
+                         .file_path = "abi/src/signal.rs",
+                         .start_line = 1,
+                         .end_line = 5,
+                         .properties_json = "{\"is_test\":false}"};
+    int64_t caller_id = cbm_store_upsert_node(st, &caller);
+    ASSERT_GT(caller_id, 0);
+    cbm_node_t other = {.project = proj,
+                        .label = "Function",
+                        .name = "other",
+                        .qualified_name = "unres-proj.abi.src.signal.other",
+                        .file_path = "abi/src/signal.rs",
+                        .start_line = 10,
+                        .end_line = 15,
+                        .properties_json = "{\"is_test\":false}"};
+    int64_t other_id = cbm_store_upsert_node(st, &other);
+    ASSERT_GT(other_id, 0);
+    cbm_edge_t e = {
+        .project = proj, .source_id = caller_id, .target_id = other_id, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(st, &e), 0);
+
+    cbm_node_t test_caller = {.project = proj,
+                              .label = "Function",
+                              .name = "test_summary",
+                              .qualified_name = "unres-proj.host.src.signal_maps.test_summary",
+                              .file_path = "host/src/signal_maps.rs",
+                              .properties_json = "{\"is_test\":true}"};
+    ASSERT_GT(cbm_store_upsert_node(st, &test_caller), 0);
+
+    cbm_coverage_row_t row = {
+        .rel_path = "host/src/signal_maps.rs",
+        .kind = "unresolved_calls",
+        .detail = "[{\"caller\":\"unres-proj.host.src.signal_maps.allow_summary\","
+                  "\"leaf\":\"name\",\"reason\":\"unknown_receiver_type\",\"line\":160,"
+                  "\"start_byte\":5897,\"end_byte\":5910},"
+                  "{\"caller\":\"unres-proj.host.src.signal_maps.render_summary\","
+                  "\"leaf\":\"name\",\"reason\":\"unknown_receiver_type\",\"start_byte\":6010},"
+                  "{\"caller\":\"unres-proj.host.src.signal_maps.test_summary\","
+                  "\"leaf\":\"name\",\"reason\":\"unknown_receiver_type\",\"start_byte\":7042}]"};
+    ASSERT_EQ(cbm_store_upsert_file_hash(st, proj, row.rel_path, "fixture", 0, 0), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(st, proj, &row, 1), CBM_STORE_OK);
+
+    /* Default: zero resolved callers, but the unresolved total surfaces. */
+    char *response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"unres-proj\",\"function_name\":\"name\",\"direction\":\"inbound\","
+        "\"depth\":1}");
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 0"));
+    ASSERT_NOT_NULL(strstr(inner, "unresolved_callers_total: 2"));
+    ASSERT_NOT_NULL(strstr(inner, "include_unresolved=true"));
+    free(inner);
+    free(response);
+
+    /* Opt-in: the call site itself, by method name. */
+    response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"unres-proj\",\"function_name\":\"name\",\"direction\":\"inbound\","
+        "\"depth\":1,\"limit\":1,\"include_unresolved\":true,\"format\":\"json\"}");
+    inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_callers_total\":2"));
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_callers_next_offset\":1"));
+    ASSERT_NOT_NULL(strstr(inner, "allow_summary"));
+    ASSERT_NOT_NULL(strstr(inner, "unknown_receiver_type"));
+    ASSERT_NOT_NULL(strstr(inner, "\"line\":160"));
+    ASSERT_NULL(strstr(inner, "render_summary"));
+    free(inner);
+    free(response);
+
+    response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"unres-proj\",\"function_name\":\"name\",\"direction\":\"inbound\","
+        "\"depth\":1,\"limit\":1,\"include_unresolved\":true,\"unresolved_offset\":1,"
+        "\"format\":\"json\"}");
+    inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "render_summary"));
+    ASSERT_NOT_NULL(strstr(inner, "\"start_byte\":6010"));
+    ASSERT_NULL(strstr(inner, "test_summary"));
+    ASSERT_NULL(strstr(inner, "unresolved_callers_next_offset"));
+    free(inner);
+    free(response);
+
+    /* A function with a resolved caller carries no unresolved section. */
+    response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"unres-proj\",\"function_name\":\"other\",\"direction\":\"inbound\","
+        "\"depth\":1}");
+    inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 1"));
+    ASSERT_NULL(strstr(inner, "unresolved_callers_total"));
+    free(inner);
+    free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* #2816: stored recursion remains visible without a CALLS self-edge. */
 TEST(tool_trace_path_recursion_metadata_issue2816) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -10940,6 +11289,240 @@ TEST(tool_trace_path_outbound_requires_project_symbol) {
         ASSERT_NOT_NULL(strstr(txt, expected));
         ASSERT_NOT_NULL(strstr(txt, "\"callees_total\":0"));
         free(txt);
+        free(out);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(tool_trace_rust_trait_inbound_resolution) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "rust-trait-trace";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/rust-trait-trace"), CBM_STORE_OK);
+    const char *methods[] = {"rust-trait-trace.Contract.apply", "rust-trait-trace.First.apply",
+                             "rust-trait-trace.Sibling.apply"};
+    const char *callers[] = {"name_use", "typed_first", "typed_sibling"};
+    const char *caller_qns[] = {"rust-trait-trace.name_use", "rust-trait-trace.typed_first",
+                                 "rust-trait-trace.typed_sibling"};
+    int64_t method_ids[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t method = {.project = project,
+                             .label = "Method",
+                             .name = "apply",
+                             .qualified_name = methods[i],
+                             .file_path = "calls.rs"};
+        cbm_node_t caller = {.project = project,
+                             .label = "Function",
+                             .name = callers[i],
+                             .qualified_name = caller_qns[i],
+                             .file_path = "calls.rs"};
+        method_ids[i] = cbm_store_upsert_node(store, &method);
+        int64_t caller_id = cbm_store_upsert_node(store, &caller);
+        ASSERT_GT(method_ids[i], 0);
+        ASSERT_GT(caller_id, 0);
+        cbm_edge_t call = {.project = project,
+                           .source_id = caller_id,
+                           .target_id = method_ids[i],
+                           .type = "CALLS",
+                           .properties_json = i == 0 ? "{\"strategy\":\"lsp_trait_name\"}"
+                                                     : "{\"strategy\":\"lsp_type_dispatch\"}"};
+        ASSERT_GT(cbm_store_insert_edge(store, &call), 0);
+        if (i > 0) {
+            cbm_edge_t binding = {.project = project,
+                                  .source_id = method_ids[i],
+                                  .target_id = method_ids[0],
+                                  .type = "OVERRIDE",
+                                  .properties_json = "{\"kind\":\"rust_trait\"}"};
+            ASSERT_GT(cbm_store_insert_edge(store, &binding), 0);
+        }
+    }
+    const char *queries[] = {methods[0], methods[1], "apply"};
+    for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"rust-trait-trace\",\"function_name\":\"%s\","
+                 "\"direction\":\"inbound\",\"depth\":1,\"format\":\"json\"}", queries[i]);
+        char *out = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *inner = extract_text_content(out);
+        ASSERT_NOT_NULL(inner);
+        yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "callers_total")), i == 1 ? 2 : 3);
+        yyjson_val *leg = yyjson_obj_get(root, "callers");
+        yyjson_val *cols = yyjson_obj_get(leg, "cols");
+        ASSERT_EQ(yyjson_arr_size(cols), 3);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get(cols, 2)), "resolution");
+        yyjson_val *name = trace_grouped_row_named(leg, "name_use", NULL);
+        ASSERT_NOT_NULL(name);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get(name, 2)), "name");
+        ASSERT_NOT_NULL(trace_grouped_row_named(leg, "typed_first", NULL));
+        ASSERT_EQ(trace_grouped_row_named(leg, "typed_sibling", NULL) != NULL, i != 1);
+        yyjson_doc_free(doc);
+        free(inner);
+        free(out);
+    }
+    const char *degree_types[] = {"CALLS", NULL};
+    cbm_search_params_t search = {.project = project,
+                                  .qn_pattern = "^rust-trait-trace[.]First[.]apply$",
+                                  .min_degree = -1,
+                                  .max_degree = -1,
+                                  .has_in_degree_filter = true,
+                                  .min_in_degree = 2,
+                                  .max_in_degree = 2,
+                                  .degree_types = degree_types};
+    cbm_search_output_t matched = {0};
+    ASSERT_EQ(cbm_store_search(store, &search, &matched), CBM_STORE_OK);
+    ASSERT_EQ(matched.count, 1);
+    ASSERT_EQ(matched.results[0].in_degree, 2);
+    cbm_store_search_free(&matched);
+    cbm_node_t unrelated = {.project = project,
+                            .label = "Method",
+                            .name = "apply",
+                            .qualified_name = "rust-trait-trace.Unrelated.apply",
+                            .file_path = "unrelated.rs",
+                            .start_line = 1,
+                            .end_line = 6};
+    ASSERT_GT(cbm_store_upsert_node(store, &unrelated), 0);
+    char *ambiguous = cbm_mcp_handle_tool(srv, "trace_path",
+                                          "{\"project\":\"rust-trait-trace\","
+                                          "\"function_name\":\"apply\",\"direction\":\"inbound\"}");
+    char *message = extract_text_content(ambiguous);
+    ASSERT_NOT_NULL(message);
+    ASSERT_NOT_NULL(strstr(message, "ambiguous"));
+    free(message);
+    free(ambiguous);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(tool_rust_unresolved_classification_reports) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "rust-classified";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/rust-classified"), CBM_STORE_OK);
+    cbm_node_t caller = {.project = project,
+                         .label = "Function",
+                         .name = "run",
+                         .qualified_name = "rust-classified.run",
+                         .file_path = "external.rs",
+                         .start_line = 1,
+                         .end_line = 4};
+    cbm_node_t target = {.project = project,
+                         .label = "Method",
+                         .name = "same",
+                         .qualified_name = "rust-classified.local.same",
+                         .file_path = "local.rs"};
+    ASSERT_GT(cbm_store_upsert_node(store, &caller), 0);
+    ASSERT_GT(cbm_store_upsert_node(store, &target), 0);
+    target.qualified_name = "rust-classified.unreachable.same";
+    target.file_path = "unreachable.rs";
+    ASSERT_GT(cbm_store_upsert_node(store, &target), 0);
+    target.qualified_name = "rust-classified.another_reachable.same";
+    target.file_path = "another_reachable.rs";
+    ASSERT_GT(cbm_store_upsert_node(store, &target), 0);
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "external.rs",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"rust-classified.run\",\"leaf\":\"same\",\"line\":2,"
+                   "\"classification\":\"external\",\"reason\":\"unknown_receiver_type\"},"
+                   "{\"caller\":\"rust-classified.run\",\"leaf\":\"Some\",\"line\":3,"
+                   "\"classification\":\"external\",\"reason\":\"function_not_in_registry\"}]"},
+        {.rel_path = "candidate.rs",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"rust-classified.other\",\"leaf\":\"same\",\"line\":2,"
+                   "\"classification\":\"in_project_candidate\","
+                   "\"candidate\":\"rust-classified.local.same\","
+                   "\"candidates\":[\"rust-classified.local.same\","
+                   "\"rust-classified.another_reachable.same\"],"
+                   "\"reason\":\"unknown_receiver_type\"}]"},
+    };
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "external.rs", "fixture", 0, 0),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "candidate.rs", "fixture", 0, 0),
+              CBM_STORE_OK);
+    cbm_project_t info = {0};
+    ASSERT_EQ(cbm_store_get_project(store, project, &info), CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.generation = info.indexed_at,
+                                .index_mode = "full",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(store, project, rows, 2, &meta), CBM_STORE_OK);
+    safe_str_free(&info.name);
+    safe_str_free(&info.root_path);
+    safe_str_free(&info.indexed_at);
+
+    char *out = cbm_mcp_handle_tool(srv, "index_status",
+                                    "{\"project\":\"rust-classified\",\"format\":\"json\"}");
+    char *inner = extract_text_content(out);
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_obj_get(yyjson_doc_get_root(doc), "unresolved_calls");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "count")), 2);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "external_count")), 2);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "in_project_candidate_count")), 1);
+    yyjson_doc_free(doc);
+    free(inner);
+    free(out);
+
+    out = cbm_mcp_handle_tool(srv, "check_index_coverage",
+                              "{\"project\":\"rust-classified\",\"paths\":[\"external.rs\","
+                              "\"candidate.rs\"],\"scopes\":[\"external.rs\",\".\"],\"format\":\"json\"}");
+    inner = extract_text_content(out);
+    ASSERT_NOT_NULL(inner);
+    doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *paths = yyjson_obj_get(root, "paths");
+    yyjson_val *scopes = yyjson_obj_get(root, "scopes");
+    yyjson_val *external = yyjson_arr_get(paths, 0);
+    yyjson_val *candidate = yyjson_arr_get(paths, 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(external, "status")), "no_recorded_issue");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(candidate, "status")), "unresolved_calls");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(external, "unresolved_external_count")), 2);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(candidate, "unresolved_in_project_candidate_count")), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(scopes, 0), "status")),
+                  "no_recorded_issue");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get(scopes, 1),
+                                         "unresolved_external_count")), 2);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get(scopes, 1),
+                                         "unresolved_in_project_candidate_count")), 1);
+    yyjson_doc_free(doc);
+    free(inner);
+    free(out);
+
+    const struct {
+        const char *symbol;
+        const char *direction;
+        const char *evidence;
+        const char *relation;
+    } traces[] = {
+        {"run", "outbound", "\"unresolved_callees_external_count\":2",
+         "\"callees_total_relation\":\"eq\""},
+        {"rust-classified.local.same", "inbound", "\"unresolved_callers_in_project_candidate_count\":1",
+         "\"callers_total_relation\":\"unknown\""},
+        {"rust-classified.another_reachable.same", "inbound",
+         "\"unresolved_callers_in_project_candidate_count\":1",
+         "\"callers_total_relation\":\"unknown\""},
+        {"rust-classified.unreachable.same", "inbound", "\"unresolved_callers_external_count\":1",
+         "\"callers_total_relation\":\"eq\""},
+    };
+    for (size_t i = 0; i < sizeof(traces) / sizeof(traces[0]); i++) {
+        char args[320];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"rust-classified\",\"function_name\":\"%s\","
+                 "\"direction\":\"%s\",\"format\":\"json\"}", traces[i].symbol, traces[i].direction);
+        out = cbm_mcp_handle_tool(srv, "trace_path", args);
+        ASSERT(response_contains_json_fragment(out, traces[i].evidence));
+        ASSERT(response_contains_json_fragment(out, traces[i].relation));
         free(out);
     }
     cbm_mcp_server_free(srv);
@@ -28895,6 +29478,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders);
     RUN_TEST(tool_get_file_outline_validates_json_path_limit_and_cancel_issue469);
     RUN_TEST(tool_search_graph_basic);
+    RUN_TEST(tool_search_graph_in_degree_filter);
     RUN_TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366);
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
     RUN_TEST(tool_search_graph_grouped_dotless_qn_round_trips);
@@ -28971,6 +29555,10 @@ SUITE(mcp) {
     RUN_TEST(tool_index_status_freshness_sample_cap_truncates);
 
     /* Tool handlers with validation */
+    RUN_TEST(tool_trace_path_node_is_test_flag);
+    RUN_TEST(tool_trace_path_unresolved_callers);
+    RUN_TEST(tool_trace_rust_trait_inbound_resolution);
+    RUN_TEST(tool_rust_unresolved_classification_reports);
     RUN_TEST(tool_trace_path_recursion_metadata_issue2816);
     RUN_TEST(tool_trace_path_recursion_union_and_edges_issue2816);
     RUN_TEST(tool_trace_path_recursion_survives_budget_floor_issue2816);

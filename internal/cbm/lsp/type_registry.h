@@ -298,6 +298,10 @@ typedef struct CBMTypeRegistry {
      * A shared registry's builder fills and seals them before the seal of
      * the registry; a per-file registry's owner attaches its own. */
     struct CBMMemberOrders *member_orders;
+
+    /* Rust: immutable short-name index of project callables. Built only for
+     * the cross-file registry, where a declaration can be shown to be unique. */
+    struct CBMRustCallableNames *rust_callable_names;
 } CBMTypeRegistry;
 
 // Initialize a registry.

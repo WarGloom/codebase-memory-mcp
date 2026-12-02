@@ -36,6 +36,7 @@
  * here to avoid pulling rust_cargo.h into every consumer that only
  * needs the LSP API. */
 struct CBMCargoManifest;
+struct CBMCargoCrate;
 
 /* Global confidence assigned to LSP-resolved call edges. The pipeline's
  * shared override resolver (`pipeline/lsp_resolve.h`) only admits entries
@@ -45,6 +46,7 @@ struct CBMCargoManifest;
 #define CBM_RUST_CONF_METHOD 0.95f      /* inherent method dispatch     */
 #define CBM_RUST_CONF_TRAIT_SOLE 0.92f  /* trait method, single impl    */
 #define CBM_RUST_CONF_TRAIT_AMB 0.85f   /* trait method, many impls     */
+#define CBM_RUST_CONF_TRAIT_NAME 0.60f  /* unique trait declaration by method name */
 #define CBM_RUST_CONF_UFCS 0.93f        /* T::method() / Self::new()    */
 #define CBM_RUST_CONF_PROMOTED 0.90f    /* through Deref / blanket impl */
 #define CBM_RUST_CONF_MACRO_KNOWN 0.85f /* known std macro mapped to fn */
@@ -146,6 +148,7 @@ typedef struct {
      * is available — the resolver still works, just without workspace
      * awareness. Owned by the caller; the RustLSPContext only borrows. */
     const struct CBMCargoManifest *cargo_manifest;
+    const struct CBMCargoCrate *cargo_crate;
 
     /* Chalk-lite trait-bound environment for the *currently-active*
      * function or impl. Populated at function/impl entry from the
@@ -324,6 +327,7 @@ typedef struct {
     bool is_interface;            /* true for traits                          */
     bool is_rust_impl_relation;   /* independent type-level impl record       */
     bool is_abstract;             /* required trait declaration (no default)  */
+    const char *constructor_qns;  /* pipe-separated tuple constructor identities */
 } CBMRustLSPDef;
 
 /* Run cross-file resolution on a single file. */
@@ -349,6 +353,8 @@ void cbm_run_rust_lsp_cross_with_manifest(CBMArena *arena, const char *source, i
  * and seal read-only. Shared across every Rust file's resolve (mirrors C/py/cs/ts).
  * Def-driven → byte-identical entries to the per-file build. */
 CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
+CBMTypeRegistry *cbm_rust_build_cross_registry_with_manifest(
+    CBMArena *arena, CBMLSPDef *defs, int def_count, const struct CBMCargoManifest *manifest);
 
 /* Cross-file Rust resolve using a pre-built shared registry (Tier-2). Skips the
  * per-file registry build; just parse + resolve. `manifest` = the same Cargo manifest

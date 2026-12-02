@@ -18,6 +18,7 @@
  * `suite_rust_lsp` at the bottom; test_main.c registers it via RUN_SUITE.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "cbm.h"
 #include "lsp/rust_lsp.h"
 #include "pipeline/lsp_resolve.h"
@@ -611,6 +612,135 @@ TEST(rustlsp_shared_registry_resolves_like_per_file) {
     ASSERT_GTE(find_confident(&out, "run", "Database.query"), 0);
 
     cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_unknown_receiver_names_unique_trait_declaration) {
+    const char *caller = "fn run(cells: Cells) {\n"
+                         "    cells.own().or_count(sink);\n"
+                         "    cells.get::<Entry>()\n"
+                         "        .or_count(|| Missing)?;\n"
+                         "}\n";
+    CBMLSPDef defs[] = {{.qualified_name = "test.count.OrCount",
+                         .short_name = "OrCount",
+                         .label = "Trait",
+                         .lang = CBM_LANG_RUST},
+                        {.qualified_name = "test.count.OrCount.or_count",
+                         .short_name = "or_count",
+                         .label = "Method",
+                         .receiver_type = "test.count.OrCount",
+                         .is_abstract = true,
+                         .lang = CBM_LANG_RUST},
+                        {.qualified_name = "test.count.Result.or_count",
+                         .short_name = "or_count",
+                         .label = "Method",
+                         .receiver_type = "core.result.Result",
+                         .def_module_qn = "test.count",
+                         .trait_qn = "OrCount",
+                         .lang = CBM_LANG_RUST},
+                        {.qualified_name = "test.audit.OtherCount",
+                         .short_name = "OtherCount",
+                         .label = "Trait",
+                         .lang = CBM_LANG_RUST},
+                        {.qualified_name = "test.audit.OtherCount.or_count",
+                         .short_name = "or_count",
+                         .label = "Method",
+                         .receiver_type = "test.audit.OtherCount",
+                         .is_abstract = true,
+                         .lang = CBM_LANG_RUST}};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&arena, defs, 3);
+    cbm_run_rust_lsp_cross_with_registry(&arena, caller, (int)strlen(caller), "test.caller", reg,
+                                         NULL, NULL, 0, NULL, NULL, &out, NULL);
+    int matches = count_confident_strategy(&out, "lsp_trait_name");
+    int target = find_confident(&out, ".run", "test.count.OrCount.or_count");
+    int concrete = find_confident(&out, ".run", "test.count.Result.or_count");
+
+    CBMResolvedCallArray ambiguous = {0};
+    reg = cbm_rust_build_cross_registry(&arena, defs, 5);
+    cbm_run_rust_lsp_cross_with_registry(&arena, caller, (int)strlen(caller), "test.caller", reg,
+                                         NULL, NULL, 0, NULL, NULL, &ambiguous, NULL);
+    int ambiguous_matches = count_confident_strategy(&ambiguous, "lsp_trait_name");
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(matches, 2);
+    ASSERT_GTE(target, 0);
+    ASSERT_EQ(concrete, -1);
+    ASSERT_EQ(ambiguous_matches, 0);
+    PASS();
+}
+
+TEST(rustlsp_unresolved_candidates_share_callable_bare_names) {
+    const char *caller = "fn run(x: Unknown) { x.observe(); process(); }\n";
+    CBMLSPDef defs[] = {{.qualified_name = "test.tools.observe",
+                         .short_name = "observe",
+                         .label = "Function",
+                         .lang = CBM_LANG_RUST},
+                        {.qualified_name = "test.tools.Store.process",
+                         .short_name = "process",
+                         .label = "Method",
+                         .receiver_type = "test.tools.Store",
+                         .lang = CBM_LANG_RUST}};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&arena, defs, 2);
+    cbm_run_rust_lsp_cross_with_registry(&arena, caller, (int)strlen(caller), "test.caller", reg,
+                                         NULL, NULL, 0, NULL, NULL, &out, NULL);
+    int matched = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *row = &out.items[i];
+        if (row->classification && strcmp(row->classification, "in_project_candidate") == 0 &&
+            row->candidate_qn && row->confidence == 0.0f) {
+            matched++;
+        }
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(matched, 2);
+    PASS();
+}
+
+TEST(rustlsp_unresolved_retains_all_reachable_identities) {
+    enum { CANDIDATES = 20 };
+    const char *caller = "fn run(x: Unknown) { x.observe(); }";
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[CANDIDATES + 1] = {0};
+    for (int i = 0; i < CANDIDATES; i++) {
+        const char *receiver = cbm_arena_sprintf(&arena, "test.types.Type%02d", i);
+        defs[i] = (CBMLSPDef){.qualified_name = cbm_arena_sprintf(&arena, "%s.observe", receiver),
+                              .short_name = "observe",
+                              .label = "Method",
+                              .receiver_type = receiver,
+                              .lang = CBM_LANG_RUST};
+    }
+    defs[CANDIDATES] = defs[3]; /* One graph identity may be registered twice. */
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&arena, defs, CANDIDATES + 1);
+    CBMResolvedCallArray out = {0};
+    cbm_run_rust_lsp_cross_with_registry(&arena, caller, (int)strlen(caller), "test.caller", reg,
+                                         NULL, NULL, 0, NULL, NULL, &out, NULL);
+    int count = 0;
+    bool last = false;
+    int failed_copy_count = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *row = &out.items[i];
+        if (!row->classification || strcmp(row->classification, "in_project_candidate") != 0) {
+            continue;
+        }
+        count = row->candidate_qn_count;
+        for (int j = 0; j < count; j++) {
+            last |= strcmp(row->candidate_qns[j], defs[CANDIDATES - 1].qualified_name) == 0;
+        }
+        CBMArena unavailable = {0};
+        CBMResolvedCall copy = {0};
+        cbm_resolvedcall_copy_diagnostics(&unavailable, &copy, row);
+        failed_copy_count = copy.candidate_qn_count;
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(count, CANDIDATES);
+    ASSERT_TRUE(last);
+    ASSERT_LT(failed_copy_count, 0);
     PASS();
 }
 
@@ -1682,13 +1812,28 @@ TEST(rustlsp_module_local_function_dispatch) {
 TEST(rustlsp_enum_variant_construction) {
     CBMFileResult *r = extract_rust(
         "enum E { A, B(i32) }\n"
+        "struct Wrap(i32);\n"
+        "fn Upper() {}\n"
         "fn make() -> E {\n"
+        "    Some(1); Ok(1); Err(1); Wrap(1); Upper();\n"
+        "    E::Unknown(1);\n"
         "    E::B(42)\n"
         "}\n");
     ASSERT_NOT_NULL(r);
-    /* Enum variant construction is a call_expression; we expect at
-     * least an attempted resolution of E::B (may be unresolved or
-     * resolved to a phantom — the key is no crash). */
+    const char *constructors[] = {".Some", ".Ok", ".Err", ".Wrap", ".E.B"};
+    for (size_t i = 0; i < sizeof(constructors) / sizeof(constructors[0]); i++) {
+        int index = require_resolved(r, "make", constructors[i]);
+        ASSERT_GTE(index, 0);
+        const CBMResolvedCall *row = &r->resolved_calls.items[index];
+        ASSERT_STR_EQ(row->reason, "constructor");
+        ASSERT_STR_EQ(row->classification, "external");
+    }
+    int typo = require_resolved(r, "make", "E.Unknown");
+    int func = require_resolved(r, "make", ".Upper");
+    ASSERT_GTE(typo, 0);
+    ASSERT_GTE(func, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[typo].reason, "function_not_in_registry");
+    ASSERT_STR_EQ(r->resolved_calls.items[func].strategy, "lsp_direct");
     cbm_free_result(r);
     PASS();
 }
@@ -6308,6 +6453,29 @@ TEST(rustlsp_partial_hrtb_stripped) {
 }
 
 /* Cargo.toml parsing. */
+TEST(rustlsp_cargo_scope_distinguishes_absence_and_allocation_failure) {
+    const char *root = th_mktempdir("cbm-rust-cargo-scope");
+    ASSERT_NOT_NULL(root);
+    cbm_gbuf_t *graph = cbm_gbuf_new("test", root);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_pipeline_ctx_t ctx = {.project_name = "test", .repo_path = root, .gbuf = graph};
+    CBMCargoManifest manifest;
+    int absent = cbm_pxc_build_rust_manifest(&ctx, &arena, &manifest);
+    int wrote = th_write_file(TH_PATH(root, "Cargo.toml"), "[package]\nname = \"rust_case\"\n");
+    CBMArena unavailable = {0};
+    int failed = cbm_pxc_build_rust_manifest(&ctx, &unavailable, &manifest);
+    int ready = cbm_pxc_build_rust_manifest(&ctx, &arena, &manifest);
+    cbm_arena_destroy(&arena);
+    cbm_gbuf_free(graph);
+    th_rmtree(root);
+    ASSERT_EQ(wrote, 0);
+    ASSERT_EQ(absent, 0);
+    ASSERT_LT(failed, 0);
+    ASSERT_GT(ready, 0);
+    PASS();
+}
+
 TEST(rustlsp_partial_cargo_parses_simple) {
     CBMArena a; cbm_arena_init(&a);
     const char *toml =
@@ -6368,7 +6536,9 @@ TEST(rustlsp_partial_cargo_handles_comments_and_quirks) {
         "regex = \"1.10\"  # version with patch\n"
         "log = \"0.4\"\n"
         "# another comment between deps\n"
-        "anyhow = { version = \"1\", optional = true }\n";
+        "anyhow = { version = \"1\", optional = true }\n"
+        "local = { optional = true, package = \"real-crate\", path = \"../local\" }\n"
+        "shared.workspace = true\n";
     CBMCargoManifest m;
     cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
     ASSERT_EQ(0, strcmp(m.package_name ? m.package_name : "", "q"));
@@ -6376,6 +6546,11 @@ TEST(rustlsp_partial_cargo_handles_comments_and_quirks) {
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "regex"));
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "log"));
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "anyhow"));
+    ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "local"));
+    ASSERT_NOT_NULL(m.deps[3].path);
+    ASSERT_STR_EQ(m.deps[3].path, "../local");
+    ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "shared"));
+    ASSERT_TRUE(m.deps[4].inherited);
     cbm_arena_destroy(&a);
     PASS();
 }
@@ -6421,6 +6596,195 @@ TEST(rustlsp_partial_chalk_lite_where_clause) {
     ASSERT_GTE(got, 1);
     cbm_free_result(r); PASS();
 }
+
+TEST(rustlsp_iterator_associated_item_in_macro_closure) {
+    CBMFileResult *r =
+        extract_rust("enum Reason { Allowed }\n"
+                     "impl Reason { const fn name(self) -> &'static str { \"allowed\" } }\n"
+                     "fn summary(counts: impl Iterator<Item = (Reason, u64)>) -> String {\n"
+                     "    counts.filter(|(_, count)| *count != 0)\n"
+                     "        .map(|(reason, count)| format!(\"{}={count}\", reason.name()))\n"
+                     "        .collect::<Vec<_>>().join(\",\")\n"
+                     "}\n");
+    ASSERT_NOT_NULL(r);
+    int call = find_confident(&r->resolved_calls, "summary", "name");
+    ASSERT_GTE(call, 0);
+    ASSERT_NOT_NULL(strstr(r->resolved_calls.items[call].callee_qn, ".Reason.name"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The impl block's own <M: Trait> bounds scope its method bodies: a generic
+ * struct field typed as the parameter dispatches through the bound trait.
+ * Before impl-level bound collection this fell to unknown_receiver_type. */
+TEST(rustlsp_impl_generic_bound_dispatch) {
+    CBMFileResult *r =
+        extract_rust("pub trait Publication { fn write_target(&mut self, index: u32); }\n"
+                     "pub struct Controller<M> { maps: M }\n"
+                     "impl<M: Publication> Controller<M> {\n"
+                     "    pub fn publish(&mut self) { self.maps.write_target(0); }\n"
+                     "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "publish", "write_target"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_impl_generic_bound_where_clause) {
+    CBMFileResult *r =
+        extract_rust("pub trait Publication { fn write_target(&mut self, index: u32); }\n"
+                     "pub struct Controller<M> { maps: M }\n"
+                     "impl<M> Controller<M> where M: Publication {\n"
+                     "    pub fn publish(&mut self) { self.maps.write_target(0); }\n"
+                     "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "publish", "write_target"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The shared-registry path resolves the same generic-impl dispatch: field
+ * types come from field_defs strings, bounds from the walked impl block. */
+TEST(rustlsp_crossfile_impl_generic_bound_dispatch) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMLSPDef defs[3];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "test.ctrl.Publication";
+    defs[0].short_name = "Publication";
+    defs[0].label = "Trait";
+    defs[0].def_module_qn = "test.ctrl";
+    defs[0].lang = CBM_LANG_RUST;
+    defs[1].qualified_name = "test.ctrl.Publication.write_target";
+    defs[1].short_name = "write_target";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "test.ctrl.Publication";
+    defs[1].def_module_qn = "test.ctrl";
+    defs[1].lang = CBM_LANG_RUST;
+    defs[2].qualified_name = "test.ctrl.Controller";
+    defs[2].short_name = "Controller";
+    defs[2].label = "Struct";
+    defs[2].def_module_qn = "test.ctrl";
+    defs[2].field_defs = "maps:M";
+    defs[2].lang = CBM_LANG_RUST;
+
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&a, defs, 3);
+    ASSERT_NOT_NULL(reg);
+    const char *caller = "impl<M: Publication> Controller<M> {\n"
+                         "    pub fn publish(&mut self) { self.maps.write_target(0); }\n"
+                         "}\n";
+    CBMResolvedCallArray out;
+    memset(&out, 0, sizeof(out));
+    cbm_run_rust_lsp_cross_with_registry(&a, caller, (int)strlen(caller), "test.ctrl", reg, NULL,
+                                         NULL, 0, NULL, NULL, &out, NULL);
+    ASSERT_GTE(find_confident(&out, "publish", "write_target"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* The type's module re-export resolves through a crate-root import row or a
+ * renamed Cargo path dependency. */
+TEST(rustlsp_cross_crate_reexport_receiver) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMLSPDef defs[2];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "test.abi.src.signal.signal_controller.SignalAuthorization";
+    defs[0].short_name = "SignalAuthorization";
+    defs[0].label = "Struct";
+    defs[0].def_module_qn = "test.abi.src.signal.signal_controller";
+    defs[0].lang = CBM_LANG_RUST;
+    defs[1].qualified_name =
+        "test.abi.src.signal.signal_controller.SignalAuthorization.is_installed";
+    defs[1].short_name = "is_installed";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "test.abi.src.signal.signal_controller.SignalAuthorization";
+    defs[1].def_module_qn = "test.abi.src.signal.signal_controller";
+    defs[1].lang = CBM_LANG_RUST;
+
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&a, defs, 2);
+    ASSERT_NOT_NULL(reg);
+    const char *caller = "fn check(s: &pinion_driver_linux_ebpf::signal::SignalAuthorization) {\n"
+                         "    s.is_installed();\n"
+                         "}\n";
+    const char *imp_names[] = {"pinion_driver_linux_ebpf"};
+    const char *imp_qns[] = {"test.abi.src"};
+    CBMResolvedCallArray out;
+    memset(&out, 0, sizeof(out));
+    cbm_run_rust_lsp_cross_with_registry(&a, caller, (int)strlen(caller), "test.service", reg,
+                                         imp_names, imp_qns, 1, NULL, NULL, &out, NULL);
+    ASSERT_GTE(find_confident(&out, "check", "is_installed"), 0);
+
+    CBMCargoManifest service;
+    CBMCargoManifest abi;
+    CBMCargoManifest root = {0};
+    cbm_cargo_parse(&a, "[package]\nname = \"service\"\n[dependencies]\n"
+                        "signal-alias = {package = \"pinion-driver-linux-ebpf\", path = \"../abi\"}\n",
+                    0, &service);
+    cbm_cargo_parse(&a, "[package]\nname = \"pinion-driver-linux-ebpf\"\n", 0, &abi);
+    CBMCargoCrate crates[] = {{.directory = "service",
+                              .qn = "test.service",
+                              .source_qn = "test.service.src",
+                              .manifest = &service},
+                             {.directory = "abi",
+                              .qn = "test.abi",
+                              .source_qn = "test.abi.src",
+                              .manifest = &abi}};
+    ASSERT_TRUE(cbm_cargo_build_graph(&a, &root, "test", crates, 2));
+    ASSERT_FALSE(cbm_cargo_qn_reachable(&root, "test.unmapped.caller", "test.unowned.target"));
+    const char *renamed = "fn check(s: &signal_alias::signal::SignalAuthorization) {\n"
+                          "    s.is_installed();\n"
+                          "}\n";
+    memset(&out, 0, sizeof(out));
+    cbm_run_rust_lsp_cross_with_registry(&a, renamed, (int)strlen(renamed), "test.service.src.lib", reg,
+                                         NULL, NULL, 0, NULL, &root, &out, NULL);
+    ASSERT_GTE(find_confident(&out, "check", "SignalAuthorization.is_installed"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* `owner: &mut impl Trait` argument dispatch on the shared-registry path:
+ * the call resolves to the trait declaration, and the impl method carries
+ * OVERRIDE to it (pass_semantic), so orphan checks exclude the override. */
+TEST(rustlsp_crossfile_impl_trait_arg_dispatch) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMLSPDef defs[2];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "test.envelope.PolicyApplicationOwner";
+    defs[0].short_name = "PolicyApplicationOwner";
+    defs[0].label = "Trait";
+    defs[0].def_module_qn = "test.envelope";
+    defs[0].lang = CBM_LANG_RUST;
+    defs[1].qualified_name = "test.envelope.PolicyApplicationOwner.permits_retry";
+    defs[1].short_name = "permits_retry";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "test.envelope.PolicyApplicationOwner";
+    defs[1].def_module_qn = "test.envelope";
+    defs[1].lang = CBM_LANG_RUST;
+
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&a, defs, 2);
+    ASSERT_NOT_NULL(reg);
+    const char *caller = "impl PolicyRecipient {\n"
+                         "    fn apply(&mut self, owner: &mut impl PolicyApplicationOwner) {\n"
+                         "        owner.permits_retry(DeliveryStatus::Indeterminate);\n"
+                         "    }\n"
+                         "}\n";
+    CBMResolvedCallArray out;
+    memset(&out, 0, sizeof(out));
+    cbm_run_rust_lsp_cross_with_registry(&a, caller, (int)strlen(caller), "test.envelope", reg,
+                                         NULL, NULL, 0, NULL, NULL, &out, NULL);
+    ASSERT_GTE(find_confident(&out, "apply", "permits_retry"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* Stdlib trait impls (Default/From/Display) have no graph trait node, so
+ * their canonical callbacks are entry points by trait+name contract; an
+ * inherent method on the same type is not. */
+
+/* eBPF program entries attached by attribute macro are entry points; an
+ * ordinary function and a longer-named attribute are not. */
 
 /* HM unification structural cases. */
 TEST(rustlsp_partial_hm_multi_var) {
@@ -6816,6 +7180,9 @@ void suite_rust_lsp(void) {
     /* Cross-file */
     RUN_TEST(rustlsp_crossfile_method_dispatch);
     RUN_TEST(rustlsp_shared_registry_resolves_like_per_file);
+    RUN_TEST(rustlsp_unknown_receiver_names_unique_trait_declaration);
+    RUN_TEST(rustlsp_unresolved_candidates_share_callable_bare_names);
+    RUN_TEST(rustlsp_unresolved_retains_all_reachable_identities);
     RUN_TEST(rustlsp_relative_type_requires_declared_module);
     RUN_TEST(rustlsp_relative_type_ambiguous_graph_paths_fail_closed);
     RUN_TEST(rustlsp_shared_registry_macro_hidden_call_has_carrier);
@@ -7372,12 +7739,19 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_gat_lifetime_stripped);
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
+    RUN_TEST(rustlsp_cargo_scope_distinguishes_absence_and_allocation_failure);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
     RUN_TEST(rustlsp_partial_chalk_lite_clone_bound);
     RUN_TEST(rustlsp_partial_chalk_lite_display_bound);
     RUN_TEST(rustlsp_partial_chalk_lite_multi_bound);
     RUN_TEST(rustlsp_partial_chalk_lite_where_clause);
+    RUN_TEST(rustlsp_impl_generic_bound_dispatch);
+    RUN_TEST(rustlsp_iterator_associated_item_in_macro_closure);
+    RUN_TEST(rustlsp_impl_generic_bound_where_clause);
+    RUN_TEST(rustlsp_crossfile_impl_generic_bound_dispatch);
+    RUN_TEST(rustlsp_cross_crate_reexport_receiver);
+    RUN_TEST(rustlsp_crossfile_impl_trait_arg_dispatch);
     RUN_TEST(rustlsp_partial_hm_multi_var);
     RUN_TEST(rustlsp_partial_hm_tuple_return);
 

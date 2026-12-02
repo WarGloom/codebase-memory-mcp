@@ -20,6 +20,7 @@
 #include "pipeline/helm_template.h"
 #include "pipeline/artifact.h"
 #include "store/store.h"
+#include "mcp/mcp.h"
 #include "semantic/semantic.h"
 #include "git/git_context.h"
 #include "foundation/dump_verify.h"
@@ -14887,7 +14888,7 @@ static int run_rust_std_receiver_probe(int pad_files, const char *tag) {
     ASSERT_EQ(named_edge_count(s, project, "CALLS", "std_map_lookup", "std_map_lookup"), 0);
     /* POSITIVE: the typed project call keeps its edge. */
     ASSERT_EQ(named_edge_count(s, project, "CALLS", "real_caller", "join"), 1);
-    /* POSITIVE: an untyped receiver still reaches the registry fallback. */
+    /* A slice iterator supplies its item type to the closure. */
     ASSERT_EQ(named_edge_count(s, project, "CALLS", "untyped_receiver", "recalibrate_gauge"), 1);
 
     cbm_store_close(s);
@@ -14985,15 +14986,23 @@ static int rust_workspace_relative_import_case(int pad_files) {
                     "pub mod net;\npub mod util;\n\npub fn json() -> u32 {\n    7\n}\n\n"
                     "pub fn env() -> u32 {\n    8\n}\n\npub fn util() -> u32 {\n    9\n}\n");
     write_temp_file(tmp, "crates/alpha/src/util.rs", "pub fn helper() -> u32 {\n    1\n}\n");
-    write_temp_file(tmp, "crates/alpha/src/net/mod.rs", "pub mod proto;\n");
-    write_temp_file(tmp, "crates/alpha/src/net/proto.rs", "pub fn encode() -> u32 {\n    10\n}\n");
+    write_temp_file(tmp, "crates/alpha/src/net/mod.rs",
+                    "pub mod proto;\npub use self::proto::Auth;\n");
+    write_temp_file(
+        tmp, "crates/alpha/src/net/proto.rs",
+        "pub fn encode() -> u32 {\n    10\n}\n"
+        "pub struct Auth;\nimpl Auth { pub fn is_installed(&self) -> bool { true } }\n");
     write_temp_file(tmp, "crates/beta/Cargo.toml",
-                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n");
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nalpha-core = { path = \"../alpha\" }\n");
     write_temp_file(tmp, "crates/beta/src/lib.rs",
                     "pub mod bridge;\npub mod net;\npub mod run;\npub mod util;\n");
     write_temp_file(tmp, "crates/beta/src/util.rs", "pub fn helper() -> u32 {\n    2\n}\n");
     write_temp_file(tmp, "crates/beta/src/net/mod.rs", "pub mod client;\npub mod proto;\n");
-    write_temp_file(tmp, "crates/beta/src/net/proto.rs", "pub fn encode() -> u32 {\n    20\n}\n");
+    write_temp_file(
+        tmp, "crates/beta/src/net/proto.rs",
+        "pub fn encode() -> u32 {\n    20\n}\n"
+        "pub struct Other;\nimpl Other { pub fn is_installed(&self) -> bool { false } }\n");
     write_temp_file(tmp, "crates/beta/src/net/client.rs",
                     "use super::proto::encode;\n"
                     "\n"
@@ -15015,12 +15024,22 @@ static int rust_workspace_relative_import_case(int pad_files) {
                     "}\n");
     write_temp_file(tmp, "crates/beta/build.rs",
                     "use std::env;\n\nfn main() {\n    let _ = env::var(\"OUT_DIR\");\n}\n");
-    write_temp_file(tmp, "crates/beta/src/bridge.rs",
-                    "use alpha_core::util::helper;\n"
-                    "\n"
-                    "pub fn cross() -> u32 {\n"
-                    "    helper()\n"
-                    "}\n");
+    write_temp_file(
+        tmp, "crates/beta/src/bridge.rs",
+        "use alpha_core::util::helper;\n"
+        "use alpha_core::net::Auth;\n"
+        "\n"
+        "pub fn cross() -> u32 {\n"
+        "    helper()\n"
+        "}\n"
+        "pub struct Startup { signal: alpha_core::net::Auth }\n"
+        "pub fn observe(startup: &mut Startup) -> bool { startup.signal.is_installed() }\n"
+        "pub fn summary(counts: impl Iterator<Item = (Auth, u32)>) -> String {\n"
+        "    counts.filter(|(_, n)| *n != 0)\n"
+        "        .map(|(value, n)| format!(\"{}={n}\", value.is_installed()))\n"
+        "        .collect::<Vec<_>>().join(\",\")\n"
+        "}\n"
+        "pub fn unknown<T>(value: T) { value.is_installed(); }\n");
     cbm_pipeline_t *p = NULL;
     cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_ws.db", &p);
     ASSERT_NOT_NULL(s);
@@ -15052,6 +15071,16 @@ static int rust_workspace_relative_import_case(int pad_files) {
     /* A workspace member named by its crate name binds into that member. */
     ASSERT_EQ(rust_import_into_file_count(s, project, bridge_rs, "helper", alpha_util), 1);
     ASSERT_GTE(named_edge_to_file_count(s, project, "CALLS", "cross", "helper", alpha_util), 1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "observe", "is_installed", alpha_proto),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "observe", "is_installed", beta_proto),
+              0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "summary", "is_installed", alpha_proto),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "unknown", "is_installed", alpha_proto),
+              0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "unknown", "is_installed", beta_proto),
+              0);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -15065,6 +15094,441 @@ TEST(pipeline_rust_workspace_relative_import_stays_in_crate) {
 
 TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel) {
     return rust_workspace_relative_import_case(52);
+}
+
+/* Exercise the public tools against the same full-index fixture as the
+ * extractor/resolver checks. The tool wrapper owns a JSON text payload. */
+static yyjson_doc *rust_fixture_tool(cbm_mcp_server_t *server, const char *tool,
+                                     const char *project, const char *extra) {
+    char args[2048];
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"format\":\"json\"%s}", project, extra);
+    /* MCP releases file-backed stores after each request. Keep the fixture
+     * cache in scope through the next open and restore it before assertions. */
+    const char *root = cbm_mcp_server_session_root(server);
+    const char *cache_dir = getenv("CBM_CACHE_DIR");
+    char *saved_cache = cache_dir ? strdup(cache_dir) : NULL;
+    if (!root || (cache_dir && !saved_cache) || cbm_setenv("CBM_CACHE_DIR", root, 1) != 0) {
+        free(saved_cache);
+        return NULL;
+    }
+    char *response = cbm_mcp_handle_tool(server, tool, args);
+    int restored =
+        saved_cache ? cbm_setenv("CBM_CACHE_DIR", saved_cache, 1) : cbm_unsetenv("CBM_CACHE_DIR");
+    free(saved_cache);
+    yyjson_doc *outer = response ? yyjson_read(response, strlen(response), 0) : NULL;
+    yyjson_val *result = outer ? yyjson_doc_get_root(outer) : NULL;
+    yyjson_val *content = yyjson_obj_get(result, "content");
+    yyjson_val *first = content ? yyjson_arr_get_first(content) : NULL;
+    const char *text = first ? yyjson_get_str(yyjson_obj_get(first, "text")) : NULL;
+    bool success = restored == 0 && !yyjson_get_bool(yyjson_obj_get(result, "isError"));
+    yyjson_doc *payload = success && text ? yyjson_read(text, strlen(text), 0) : NULL;
+    if (!payload) {
+        fprintf(stderr, "Rust fixture tool %s: %s\n", tool, text ? text : "missing payload");
+    }
+    yyjson_doc_free(outer);
+    free(response);
+    return payload;
+}
+
+static cbm_mcp_server_t *rust_fixture_server(cbm_store_t *store, const char *project,
+                                             const char *root) {
+    char db_path[CBM_SZ_1K];
+    int written = snprintf(db_path, sizeof(db_path), "%s/%s.db", root, project);
+    if (written < 0 || (size_t)written >= sizeof(db_path) ||
+        cbm_store_backup_path(cbm_store_db_path(store), db_path) != CBM_STORE_OK) {
+        return NULL;
+    }
+
+    cbm_mcp_server_t *server = cbm_mcp_server_new(NULL);
+    if (!server || !cbm_mcp_server_set_session_context(server, root, NULL)) {
+        cbm_mcp_server_free(server);
+        return NULL;
+    }
+    cbm_mcp_server_set_background_tasks(server, false);
+    return server;
+}
+
+static bool rust_fixture_no_project_misses(cbm_mcp_server_t *server, const char *project) {
+    yyjson_doc *status = rust_fixture_tool(server, "index_status", project, "");
+    yyjson_val *summary =
+        status ? yyjson_obj_get(yyjson_doc_get_root(status), "unresolved_calls") : NULL;
+    yyjson_val *count = summary ? yyjson_obj_get(summary, "in_project_candidate_count") : NULL;
+    bool complete = count && yyjson_is_int(count) && yyjson_get_int(count) == 0;
+    yyjson_doc_free(status);
+    return complete;
+}
+
+static int rust_turbofish_callers_case(int pad_files) {
+    char tmp[] = "/tmp/cbm_rs_turbofish_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "mod emit;\nmod signal;\npub struct Ctx;\n");
+    write_temp_file(tmp, "src/emit/entry.rs",
+                    "use crate::Ctx;\n"
+                    "pub(crate) fn previous_verdict<const ARG: usize>(ctx: &Ctx) -> Option<i32> { None }\n"
+                    "pub(crate) fn plain(ctx: &Ctx) -> Option<i32> { None }\n"
+                    "pub(crate) fn typed<'a, T: 'a, const N: usize>(ctx: &'a T) -> usize { N }\n");
+    write_temp_file(tmp, "src/emit/mod.rs",
+                    "mod entry;\nmod path_walk;\n"
+                    "pub(crate) use entry::{previous_verdict, plain, typed};\n");
+    write_temp_file(tmp, "src/signal.rs",
+                    "use crate::{emit, Ctx};\nuse crate::emit::typed;\n"
+                    "fn task_kill(ctx: Ctx) -> i32 {\n"
+                    "    if let Some(p) = emit::previous_verdict::<4>(&ctx) { return p; }\n"
+                    "    if let Some(p) = emit::plain(&ctx) { return p; }\n    0\n}\n"
+                    "fn generic_forms(ctx: Ctx) {\n    const LIMIT: usize = 4;\n"
+                    "    typed::<'_, Ctx, 2>(&ctx);\n"
+                    "    emit::typed::<'_, Ctx, LIMIT>(&ctx);\n}\n");
+    write_temp_file(tmp, "src/emit/path_walk.rs",
+                    "use crate::Ctx;\nfn entry<const V: usize>(ctx: Ctx) -> i32 {\n"
+                    "    if let Some(p) = super::previous_verdict::<V>(&ctx) { return p; }\n"
+                    "    0\n}\n");
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, pad_files, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "task_kill", "previous_verdict",
+                                       "src/emit/entry.rs"), 1);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "entry", "previous_verdict",
+                                       "src/emit/entry.rs"), 1);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "generic_forms", "typed",
+                                       "src/emit/entry.rs"), 1);
+    cbm_mcp_server_t *server = rust_fixture_server(store, project, tmp);
+    ASSERT_NOT_NULL(server);
+    ASSERT_TRUE(rust_fixture_no_project_misses(server, project));
+    yyjson_doc *trace = rust_fixture_tool(server, "trace_path", project,
+        ",\"function_name\":\"previous_verdict\",\"direction\":\"inbound\"");
+    ASSERT_NOT_NULL(trace);
+    yyjson_val *root = yyjson_doc_get_root(trace);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "callers_total")), 2);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "callers_total_relation")), "eq");
+    yyjson_doc_free(trace);
+    yyjson_doc *search = rust_fixture_tool(server, "search_graph", project,
+        ",\"name_pattern\":\"^previous_verdict$\",\"relationship\":\"CALLS\",\"min_in_degree\":1");
+    ASSERT_NOT_NULL(search);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_doc_get_root(search), "total")), 1);
+    yyjson_doc_free(search);
+    cbm_mcp_server_free(server);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_turbofish_callers) {
+    return rust_turbofish_callers_case(0);
+}
+
+TEST(pipeline_rust_turbofish_callers_parallel) {
+    return rust_turbofish_callers_case(52);
+}
+
+static int rust_trait_name_callers_case(int pad_files) {
+    char tmp[] = "/tmp/cbm_rs_trait_callers_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "mod count;\nmod caller;\n");
+    write_temp_file(tmp, "src/count.rs",
+                    "pub trait CountSink {}\npub struct Missing;\n"
+                    "pub(crate) trait OrCount<T> {\n"
+                    "    fn or_count<S: CountSink>(self, sink: impl FnOnce() -> S) -> Option<T>;\n}\n"
+                    "impl<T> OrCount<T> for Result<T, Missing> {\n"
+                    "    fn or_count<S: CountSink>(self, sink: impl FnOnce() -> S) -> Option<T> { None }\n}\n"
+                    "pub struct OtherResult;\nimpl OrCount<i32> for OtherResult {\n"
+                    "    fn or_count<S: CountSink>(self, sink: impl FnOnce() -> S) -> Option<i32> { None }\n}\n");
+    char callers_source[8192];
+    int used = snprintf(callers_source, sizeof(callers_source),
+                    "use crate::count::OrCount;\n"
+                    "fn own_case(cells: Unknown, sink: Unknown) {\n"
+                    "    let Some(mut s) = cells.own().or_count(sink) else { return };\n}\n"
+                    "fn chain_case(cells: Unknown, site: Unknown) -> Option<()> {\n"
+                    "    let s = cells\n        .get::<ClassicSysEnter>()\n"
+                    "        .or_count(|| TaskCellMissing(site))?;\n    Some(())\n}\n"
+                    "fn repeated(cells: Unknown, sink: Unknown) {\n"
+                    "    cells.own().or_count(sink);\n    cells.own().or_count(sink);\n}\n");
+    ASSERT_GT(used, 0);
+    ASSERT_LT(used, (int)sizeof(callers_source));
+    /* Twenty-two occurrences in fourteen callers: occurrence extraction and
+     * the graph's per-caller CALLS edge deduplication are separate contracts. */
+    for (int i = 0; i < 11; i++) {
+        int written = snprintf(callers_source + used, sizeof(callers_source) - (size_t)used,
+            "fn extra%d(cells: Unknown, sink: Unknown) {\n"
+            "    cells.own().or_count(sink);\n%s}\n", i,
+            i < 7 ? "    cells.get::<ClassicSysEnter>().or_count(sink);\n" : "");
+        ASSERT_GT(written, 0);
+        ASSERT_LT(written, (int)sizeof(callers_source) - used);
+        used += written;
+    }
+    write_temp_file(tmp, "src/caller.rs", callers_source);
+    CBMFileResult *extracted = cbm_extract_file(callers_source, used, CBM_LANG_RUST, "fixture",
+                                               "src/caller.rs", 0, NULL, NULL);
+    ASSERT_NOT_NULL(extracted);
+    int occurrences = 0;
+    for (int i = 0; i < extracted->calls.count; i++) {
+        const CBMCall *call = &extracted->calls.items[i];
+        if (strcmp(cbm_lsp_bare_segment(call->callee_name), "or_count") == 0) {
+            ASSERT_GT(call->site_end_byte, call->site_start_byte);
+            occurrences++;
+        }
+    }
+    ASSERT_EQ(occurrences, 22);
+    cbm_free_result(extracted);
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, pad_files, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+    const char *callers[] = {"own_case", "chain_case", "repeated"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_TRUE(cross_file_call_to_owner_has_strategy(store, project, callers[i], "or_count",
+                                                         ".OrCount.", "lsp_trait_name"));
+    }
+    for (int i = 0; i < 11; i++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), "extra%d", i);
+        ASSERT_TRUE(cross_file_call_to_owner_has_strategy(store, project, caller, "or_count",
+                                                         ".OrCount.", "lsp_trait_name"));
+    }
+    cbm_mcp_server_t *server = rust_fixture_server(store, project, tmp);
+    ASSERT_NOT_NULL(server);
+    ASSERT_TRUE(rust_fixture_no_project_misses(server, project));
+    char function[1024];
+    const char *owners[] = {"OrCount", "Result", "OtherResult", NULL};
+    for (int i = 0; i < 4; i++) {
+        if (owners[i]) {
+            snprintf(function, sizeof(function),
+                     ",\"function_name\":\"%s.src.count.%s.or_count\",\"direction\":\"inbound\",\"limit\":100",
+                     project, owners[i]);
+        } else {
+            snprintf(function, sizeof(function),
+                     ",\"function_name\":\"or_count\",\"direction\":\"inbound\",\"limit\":100");
+        }
+        yyjson_doc *trace = rust_fixture_tool(server, "trace_path", project, function);
+        ASSERT_NOT_NULL(trace);
+        yyjson_val *root = yyjson_doc_get_root(trace);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "callers_total")), 14);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "callers_total_relation")), "eq");
+        yyjson_val *table = yyjson_obj_get(root, "callers");
+        yyjson_val *columns = yyjson_obj_get(table, "cols");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get_last(columns)), "resolution");
+        yyjson_val *groups = yyjson_obj_get(table, "groups");
+        size_t g, group_count;
+        yyjson_val *group;
+        int marked = 0;
+        yyjson_arr_foreach(groups, g, group_count, group) {
+            size_t r, row_count;
+            yyjson_val *row;
+            yyjson_arr_foreach(yyjson_obj_get(group, "rows"), r, row_count, row) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get_last(row)), "name");
+                marked++;
+            }
+        }
+        ASSERT_EQ(marked, 14);
+        yyjson_doc_free(trace);
+        if (owners[i]) {
+            snprintf(function, sizeof(function),
+                     ",\"qn_pattern\":\"^%s.src.count.%s.or_count$\",\"min_in_degree\":1",
+                     project, owners[i]);
+            yyjson_doc *search = rust_fixture_tool(server, "search_graph", project, function);
+            ASSERT_NOT_NULL(search);
+            ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_doc_get_root(search), "total")), 1);
+            yyjson_doc_free(search);
+        }
+    }
+    cbm_mcp_server_free(server);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_trait_name_callers) {
+    return rust_trait_name_callers_case(0);
+}
+
+TEST(pipeline_rust_trait_name_callers_parallel) {
+    return rust_trait_name_callers_case(52);
+}
+
+static int rust_unresolved_classification_case(int pad_files) {
+    char tmp[] = "/tmp/cbm_rs_diagnostics_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "mod external;\nmod ambiguous;\nmod constructors;\n");
+    write_temp_file(tmp, "src/constructors.rs",
+                    "pub(crate) struct Wrap(pub(crate) i32);\n"
+                    "pub(crate) enum Choice { Value(i32) }\n");
+    write_temp_file(tmp, "src/external.rs",
+                    "use crate::constructors::{Wrap, Choice};\n"
+                    "fn externals(n: Unknown) {\n"
+                    "    Some(1);\n    Ok(1);\n    Err(1);\n    Wrap(1);\n"
+                    "    Choice::Value(1);\n    n.wrapping_add(1);\n"
+                    "    n.cast();\n    n.map_err(|e| e);\n    n.get_ptr_mut();\n}\n");
+    write_temp_file(tmp, "src/ambiguous.rs",
+                    "trait First { fn project_miss(&self); }\n"
+                    "trait Second { fn project_miss(&self); }\n"
+                    "fn ambiguous(n: Unknown) { n.project_miss(); }\n");
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, pad_files, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, project, &rows, &count), CBM_STORE_OK);
+    int external_sites = 0;
+    int project_sites = 0;
+    bool prelude[3] = {false};
+    const char *prelude_names[] = {"Some", "Ok", "Err"};
+    for (int i = 0; i < count; i++) {
+        if (strcmp(rows[i].kind, "unresolved_calls") != 0) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *sites = yyjson_doc_get_root(doc);
+        size_t j, maximum;
+        yyjson_val *site;
+        yyjson_arr_foreach(sites, j, maximum, site) {
+            const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
+            if (!leaf) {
+                continue;
+            }
+            const char *classification = yyjson_get_str(yyjson_obj_get(site, "classification"));
+            ASSERT_NOT_NULL(classification);
+            if (strcmp(rows[i].rel_path, "src/external.rs") == 0) {
+                ASSERT_STR_EQ(classification, "external");
+                external_sites++;
+                if (strcmp(leaf, "Some") == 0 || strcmp(leaf, "Ok") == 0 ||
+                    strcmp(leaf, "Err") == 0 || strcmp(leaf, "Wrap") == 0 ||
+                    strcmp(leaf, "Value") == 0) {
+                    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")), "constructor");
+                }
+                for (int k = 0; k < 3; k++) {
+                    prelude[k] |= strcmp(leaf, prelude_names[k]) == 0;
+                }
+            } else if (strcmp(leaf, "project_miss") == 0) {
+                ASSERT_STR_EQ(classification, "in_project_candidate");
+                project_sites++;
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    cbm_store_free_coverage(rows, count);
+    ASSERT_GTE(external_sites, 9);
+    ASSERT_EQ(project_sites, 1);
+    ASSERT_TRUE(prelude[0] && prelude[1] && prelude[2]);
+    cbm_mcp_server_t *server = rust_fixture_server(store, project, tmp);
+    ASSERT_NOT_NULL(server);
+    yyjson_doc *trace = rust_fixture_tool(server, "trace_path", project,
+        ",\"function_name\":\"externals\",\"direction\":\"outbound\"");
+    ASSERT_NOT_NULL(trace);
+    yyjson_val *root = yyjson_doc_get_root(trace);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "callees_total_relation")), "eq");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "unresolved_callees_external_count")),
+              external_sites);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "unresolved_callees_in_project_candidate_count")),
+              0);
+    yyjson_doc_free(trace);
+    cbm_mcp_server_free(server);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_unresolved_classification) {
+    return rust_unresolved_classification_case(0);
+}
+
+TEST(pipeline_rust_unresolved_classification_parallel) {
+    return rust_unresolved_classification_case(52);
+}
+
+static int rust_dependency_candidates_case(int pad_files) {
+    char tmp[] = "/tmp/cbm_rs_dependencies_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\", \"crates/unrelated\"]\n"
+                    "[workspace.dependencies]\nend = { package = \"c-core\", path = \"crates/c\" }\n");
+    write_temp_file(tmp, "crates/a/Cargo.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nmiddle = { path = \"../b\" }\n");
+    write_temp_file(tmp, "crates/b/Cargo.toml",
+                    "[package]\nname = \"middle\"\nversion = \"0.1.0\"\n"
+                    "[dependencies.end]\nworkspace = true\n");
+    write_temp_file(tmp, "crates/b/src/lib.rs", "pub fn bridge() {}\n");
+    write_temp_file(tmp, "crates/c/Cargo.toml",
+                    "[package]\nname = \"c-core\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/c/src/lib.rs",
+                    "pub trait OrCount { fn or_count(&self); }\n"
+                    "pub struct Counter;\nimpl OrCount for Counter { fn or_count(&self) {} }\n");
+    write_temp_file(tmp, "crates/unrelated/Cargo.toml",
+                    "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/unrelated/src/lib.rs",
+                    "pub trait OtherOrCount { fn or_count(&self); }\n"
+                    "pub struct ArmedScopeMap;\n"
+                    "impl ArmedScopeMap { pub fn insert(&mut self) {} }\n"
+                    "pub fn hidden() {}\n");
+    write_temp_file(tmp, "crates/a/src/lib.rs",
+                    "fn reachable(x: Unknown) { x.or_count(); }\n"
+                    "fn isolated(x: Unknown) { x.insert(); unrelated::hidden(); }\n");
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, pad_files, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "reachable", "or_count",
+                                       "crates/c/src/lib.rs"), 1);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "reachable", "or_count",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "isolated", "hidden",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "isolated", "insert",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "USAGE", "isolated", "hidden",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "USAGE", "isolated", "insert",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALL_REFERENCE", "isolated", "hidden",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALL_REFERENCE", "isolated", "insert",
+                                       "crates/unrelated/src/lib.rs"), 0);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, project, &rows, &count), CBM_STORE_OK);
+    int isolated_external = 0;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(rows[i].kind, "unresolved_calls") != 0 ||
+            strcmp(rows[i].rel_path, "crates/a/src/lib.rs") != 0) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+        ASSERT_NOT_NULL(doc);
+        size_t j, maximum;
+        yyjson_val *site;
+        yyjson_arr_foreach(yyjson_doc_get_root(doc), j, maximum, site) {
+            const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
+            if (leaf && (strcmp(leaf, "insert") == 0 || strcmp(leaf, "hidden") == 0)) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "classification")), "external");
+                ASSERT_NULL(yyjson_obj_get(site, "candidate"));
+                isolated_external++;
+            }
+            ASSERT_FALSE(leaf && strcmp(leaf, "or_count") == 0);
+        }
+        yyjson_doc_free(doc);
+    }
+    ASSERT_EQ(isolated_external, 2);
+    cbm_store_free_coverage(rows, count);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_dependency_candidates) {
+    return rust_dependency_candidates_case(0);
+}
+
+TEST(pipeline_rust_dependency_candidates_parallel) {
+    return rust_dependency_candidates_case(52);
 }
 
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
@@ -38387,6 +38851,14 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
+    RUN_TEST(pipeline_rust_turbofish_callers);
+    RUN_TEST(pipeline_rust_turbofish_callers_parallel);
+    RUN_TEST(pipeline_rust_trait_name_callers);
+    RUN_TEST(pipeline_rust_trait_name_callers_parallel);
+    RUN_TEST(pipeline_rust_unresolved_classification);
+    RUN_TEST(pipeline_rust_unresolved_classification_parallel);
+    RUN_TEST(pipeline_rust_dependency_candidates);
+    RUN_TEST(pipeline_rust_dependency_candidates_parallel);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);

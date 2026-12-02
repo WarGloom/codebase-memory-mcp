@@ -386,6 +386,8 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* Rust tuple structs and tuple enum variants, qualified and '|'-joined. */
+    const char *rust_constructor_qns;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
@@ -758,6 +760,11 @@ typedef struct {
      * appended to callee_qn when the edge is written; NULL = none (always,
      * until a language enables its callable_identity mode). */
     const char *callee_sig;
+    /* Rust diagnostics from the resolver's reachable callable registry. */
+    const char *classification; /* "external" or "in_project_candidate" */
+    const char *candidate_qn;   /* representative candidate, when known */
+    const char **candidate_qns; /* candidate identities before the coverage budget is applied */
+    int candidate_qn_count;     /* -1 when the candidate list could not be retained */
 } CBMResolvedCall;
 
 typedef struct {
@@ -1673,6 +1680,8 @@ void cbm_impltrait_push(CBMImplTraitArray *arr, CBMArena *a, CBMImplTrait it);
 int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result);
 #endif
 void cbm_resolvedcall_push(CBMResolvedCallArray *arr, CBMArena *a, CBMResolvedCall rc);
+void cbm_resolvedcall_copy_diagnostics(CBMArena *arena, CBMResolvedCall *dst,
+                                       const CBMResolvedCall *src);
 void cbm_channels_push(CBMChannelArray *arr, CBMArena *a, CBMChannel ch);
 void cbm_diagram_arrows_push(CBMDiagramArrowArray *arr, CBMArena *a, CBMDiagramArrow da);
 

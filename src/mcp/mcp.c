@@ -571,15 +571,35 @@ static const tool_def_t TOOLS[] = {
 
     {"search_graph",
      "Find symbols via BM25 query, regex name/qn filters, or semantic_query. Rows keep "
-     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS.",
+     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+     "min_degree/max_degree bound the combined in+out count; max_in_degree/min_in_degree "
+     "bound inbound edges only (max_in_degree=0: no indexed callers), scoped by degree_types or "
+     "relationship, with exclude_test_callers to ignore test-code callers. Inbound bounds apply "
+     "to structural search. Rust trait-method inbound CALLS include callers of linked "
+     "declarations or implementations.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
      "\"query\":{\"type\":\"string\"},"
      "\"label\":{\"type\":\"string\"},\"name_pattern\":{\"type\":\"string\"},\"qn_pattern\":{"
      "\"type\":\"string\"},\"file_pattern\":{\"type\":\"string\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
-     "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
-     "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
+     "\"relationship\":{\"type\":\"string\",\"description\":\"Require an incident edge of this "
+     "type in ordinary structural search. With an inbound bound, scope the count when "
+     "degree_types is omitted.\"},\"min_degree\":{\"type\":\"integer\"},"
+     "\"max_degree\":{\"type\":\"integer\"},"
+     "\"min_in_degree\":{\"type\":\"integer\",\"description\":\"Minimum inbound edge count "
+     "(default: unbounded). Counts degree_types, else relationship, else the standard five "
+     "edge types.\"},"
+     "\"max_in_degree\":{\"type\":\"integer\",\"description\":\"Maximum inbound edge count; "
+     "0 selects symbols with no inbound edge of the counted types. Independent of "
+     "max_degree, which bounds in+out combined.\"},"
+     "\"degree_types\":{\"type\":\"array\",\"maxItems\":8,\"items\":{\"type\":\"string\"},"
+     "\"description\":\"Edge types counted by min_in_degree/max_in_degree, e.g. "
+     "[\\\"CALLS\\\",\\\"USAGE\\\",\\\"CALL_REFERENCE\\\"]. Requires an in-degree filter.\"},"
+     "\"exclude_test_callers\":{\"type\":\"boolean\",\"description\":\"Inbound-degree filter "
+     "ignores edges from indexed tests and test helpers. Requires an in-degree filter.\"},"
+     "\"exclude_entry_points\":{\"type\":\"boolean\",\"description\":\"With an inbound bound, "
+     "exclude indexed entry points and method overrides.\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
      "else omit query.\"},"
@@ -649,7 +669,14 @@ static const tool_def_t TOOLS[] = {
      "\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add hop-risk labels.\"},\"include_tests\":{\"type\":\"boolean\","
-     "\"default\":false},"
+     "\"default\":false,\"description\":\"Test rows are decided by the node's is_test flag "
+     "(path shape only as fallback).\"},"
+     "\"include_unresolved\":{\"type\":\"boolean\",\"default\":false,"
+     "\"description\":\"Inbound calls: list recorded unresolved sites with the same bare "
+     "callee name. Rust sites report reachability classification. At most min(limit, 50) "
+     "sites per page.\"},"
+     "\"unresolved_offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,"
+     "\"description\":\"Pass unresolved_callers_next_offset to page the unresolved sites.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
      "grouped tables.\"},"
@@ -1017,6 +1044,9 @@ static bool mcp_tool_allowed(cbm_mcp_tool_profile_t profile, const char *name) {
     } else if (profile == CBM_MCP_TOOL_PROFILE_SCOUT) {
         allowed = scout_tools;
         allowed_count = sizeof(scout_tools) / sizeof(scout_tools[0]);
+    }
+    if (!allowed) {
+        return false;
     }
     for (size_t i = 0U; i < allowed_count; i++) {
         if (strcmp(name, allowed[i]) == 0) {
@@ -4841,7 +4871,7 @@ static bool search_graph_semantic_query_present(const char *args) {
  * (compact_out.h). format:"json" keeps a stable grouped model;
  * include_connected adds a `connected` column in both encodings. */
 
-enum { SG_MAX_EXTRA_FIELDS = 12 };
+enum { SG_MAX_EXTRA_FIELDS = 12, SG_MAX_DEGREE_TYPES = 8 };
 
 /* Internal-only node properties never emitted to agents: similarity /
  * semantic pipeline intermediates (minhash fingerprint, structural profile,
@@ -5555,6 +5585,44 @@ static char *sg_budget_floor(bool json_format, int total, int offset,
     return json;
 }
 
+/* degree_types strings are borrowed from the returned document. Reject an
+ * invalid list so a discarded edge type cannot create a false candidate. */
+static int sg_parse_degree_types(const char *args, const char *out[], int max_out,
+                                 yyjson_doc **out_owner) {
+    *out_owner = NULL;
+    out[0] = NULL;
+    yyjson_doc *args_doc = yyjson_read(args, strlen(args), 0);
+    yyjson_val *args_root = args_doc ? yyjson_doc_get_root(args_doc) : NULL;
+    yyjson_val *tv = args_root ? yyjson_obj_get(args_root, "degree_types") : NULL;
+    if (!tv) {
+        yyjson_doc_free(args_doc);
+        return 0;
+    }
+    if (!yyjson_is_arr(tv) || yyjson_arr_size(tv) > (size_t)max_out) {
+        yyjson_doc_free(args_doc);
+        return CBM_NOT_FOUND;
+    }
+    int n = 0;
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val *item;
+    yyjson_arr_foreach(tv, idx, max, item) {
+        const char *s = yyjson_get_str(item);
+        if (!s || !s[0] || strlen(s) != yyjson_get_len(item) || !validate_edge_type(s)) {
+            yyjson_doc_free(args_doc);
+            return CBM_NOT_FOUND;
+        }
+        out[n++] = s;
+    }
+    out[n] = NULL;
+    if (n == 0) {
+        yyjson_doc_free(args_doc);
+        return 0;
+    }
+    *out_owner = args_doc;
+    return n;
+}
+
 static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     /* Inner phase split: every tool leaks the same ~4 MB per request, so the
      * retainer is in what the handlers share -- store resolution or the query
@@ -5631,6 +5699,30 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
             "unchanged arguments.",
             true);
     }
+    int min_in_degree = cbm_mcp_get_int_arg(args, "min_in_degree", CBM_NOT_FOUND);
+    int max_in_degree = cbm_mcp_get_int_arg(args, "max_in_degree", CBM_NOT_FOUND);
+    bool has_in_degree_filter = min_in_degree >= 0 || max_in_degree >= 0;
+    bool exclude_test_callers = cbm_mcp_get_bool_arg(args, "exclude_test_callers");
+    const char *degree_types[SG_MAX_DEGREE_TYPES + 1];
+    yyjson_doc *degree_types_owner = NULL;
+    int ndegree_types =
+        sg_parse_degree_types(args, degree_types, SG_MAX_DEGREE_TYPES, &degree_types_owner);
+    const char *degree_error = NULL;
+    if (ndegree_types < 0) {
+        degree_error = "degree_types must be an array of up to 8 edge types made of uppercase "
+                       "letters and underscores";
+    } else if ((ndegree_types > 0 || exclude_test_callers) && !has_in_degree_filter) {
+        degree_error = "degree_types and exclude_test_callers require max_in_degree or "
+                       "min_in_degree";
+    } else if (has_in_degree_filter && query && query[0]) {
+        degree_error = "min_in_degree and max_in_degree require structural search; omit query";
+    }
+    if (degree_error) {
+        yyjson_doc_free(degree_types_owner);
+        free(query);
+        free(project);
+        return cbm_mcp_text_result(degree_error, true);
+    }
     if (query && query[0]) {
         char *q_file_pattern = cbm_mcp_get_string_arg(args, "file_pattern");
         char *q_label = cbm_mcp_get_string_arg(args, "label");
@@ -5673,9 +5765,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         free(qn_pattern);
         free(file_pattern);
         free(relationship);
+        if (degree_types_owner) {
+            yyjson_doc_free(degree_types_owner);
+        }
         return cbm_mcp_text_result("relationship must be uppercase letters and underscores", true);
     }
-
     cbm_search_params_t params = {
         .project = project,
         .label = label,
@@ -5689,6 +5783,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .offset = offset,
         .min_degree = min_degree,
         .max_degree = max_degree,
+        .has_in_degree_filter = has_in_degree_filter,
+        .min_in_degree = min_in_degree,
+        .max_in_degree = max_in_degree,
+        .degree_types = ndegree_types > 0 ? degree_types : NULL,
+        .exclude_test_callers = exclude_test_callers,
         .kind = kind_arg,
         .namespace_name = ns_arg,
     };
@@ -5709,6 +5808,9 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     if (sq_status != SQ_RUN_OK) {
         if (fields_owner) {
             yyjson_doc_free(fields_owner);
+        }
+        if (degree_types_owner) {
+            yyjson_doc_free(degree_types_owner);
         }
         free(project);
         free(label);
@@ -5746,7 +5848,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
      * page. Combined calls retain both independently ranked result sets. */
     bool has_filters = label || name_pattern || qn_pattern || file_pattern || relationship ||
                        exclude_entry_points || min_degree != CBM_NOT_FOUND ||
-                       max_degree != CBM_NOT_FOUND;
+                       max_degree != CBM_NOT_FOUND || has_in_degree_filter;
     bool semantic_only = sq_present && !has_filters;
     cbm_search_output_t out = {0};
     char search_error[CBM_SZ_512] = "";
@@ -5754,6 +5856,10 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         /* A refused or invalid regex aborts the row scan inside SQLite; the
          * store's reason is the caller's only hint about the pattern. */
         snprintf(search_error, sizeof(search_error), "search_graph: %s", cbm_store_error(store));
+    }
+    /* params borrowed the degree_types strings; the search has consumed them. */
+    if (degree_types_owner) {
+        yyjson_doc_free(degree_types_owner);
     }
 
     const char *diagnostic_hint = NULL;
@@ -6930,6 +7036,85 @@ cleanup:
  * the graph, stored outside it). Full per-project list, capped generously. */
 enum { COVERAGE_FILE_CAP = 500 };
 
+typedef enum {
+    UNRESOLVED_UNCLASSIFIED,
+    UNRESOLVED_EXTERNAL,
+    UNRESOLVED_IN_PROJECT_CANDIDATE,
+} unresolved_class_t;
+
+typedef struct {
+    int64_t external;
+    int64_t in_project;
+    bool truncated;
+} unresolved_counts_t;
+
+static bool is_rust_source_path(const char *path) {
+    const char *ext = path ? strrchr(path, '.') : NULL;
+    return ext && strcmp(ext, ".rs") == 0;
+}
+
+static unresolved_class_t unresolved_site_class(yyjson_val *site) {
+    const char *classification = yyjson_get_str(yyjson_obj_get(site, "classification"));
+    if (classification && strcmp(classification, "external") == 0) {
+        return UNRESOLVED_EXTERNAL;
+    }
+    if (classification && strcmp(classification, "in_project_candidate") == 0) {
+        return UNRESOLVED_IN_PROJECT_CANDIDATE;
+    }
+    return UNRESOLVED_UNCLASSIFIED;
+}
+
+static bool unresolved_site_is_incomplete(yyjson_val *site) {
+    return !yyjson_is_obj(site) || yyjson_get_bool(yyjson_obj_get(site, "truncated"));
+}
+
+/* True when the entire row is classified external. Legacy rows and
+ * truncated records still carry the original coverage signal. */
+static bool count_unresolved_row(const cbm_coverage_row_t *row, unresolved_counts_t *counts) {
+    if (!is_rust_source_path(row->rel_path)) {
+        return false;
+    }
+    yyjson_doc *doc = row->detail ? yyjson_read(row->detail, strlen(row->detail), 0) : NULL;
+    yyjson_val *sites = doc ? yyjson_doc_get_root(doc) : NULL;
+    bool external_only = yyjson_is_arr(sites) && yyjson_arr_size(sites) != 0;
+    counts->truncated |= !yyjson_is_arr(sites);
+    size_t index, size;
+    yyjson_val *site;
+    yyjson_arr_foreach(sites, index, size, site) {
+        if (unresolved_site_is_incomplete(site)) {
+            counts->truncated = true;
+            external_only = false;
+            continue;
+        }
+        unresolved_class_t classification = unresolved_site_class(site);
+        counts->external += classification == UNRESOLVED_EXTERNAL;
+        counts->in_project += classification == UNRESOLVED_IN_PROJECT_CANDIDATE;
+        external_only &= classification == UNRESOLVED_EXTERNAL;
+    }
+    yyjson_doc_free(doc);
+    return external_only;
+}
+
+static int coverage_count_unresolved_rows(const cbm_coverage_row_t *rows, int count,
+                                          unresolved_counts_t *counts) {
+    int external_only_rows = 0;
+    for (int i = 0; i < count; i++) {
+        if (rows[i].kind && strcmp(rows[i].kind, "unresolved_calls") == 0) {
+            external_only_rows += count_unresolved_row(&rows[i], counts);
+        }
+    }
+    return external_only_rows;
+}
+
+static void add_unresolved_coverage_counts(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                                           const unresolved_counts_t *counts) {
+    yyjson_mut_obj_add_int(doc, obj, "unresolved_external_count", counts->external);
+    yyjson_mut_obj_add_int(doc, obj, "unresolved_in_project_candidate_count", counts->in_project);
+    if (counts->truncated) {
+        yyjson_mut_obj_add_bool(doc, obj, "unresolved_counts_truncated", true);
+    }
+}
+
 static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
                                 const char *project, const char *indexed_at, int sample_limit) {
     cbm_coverage_row_t *rows = NULL;
@@ -6947,6 +7132,7 @@ static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_s
     int pp_n = 0;
     int pu_n = 0;
     int unresolved_n = 0;
+    unresolved_counts_t unresolved_counts = {0};
     int sk_n = 0;
     int ni_dir_n = 0;
     int ni_file_n = 0;
@@ -6977,6 +7163,7 @@ static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_s
             }
             pu_n++;
         } else if (strcmp(kind, "unresolved_calls") == 0) {
+            (void)count_unresolved_row(&rows[i], &unresolved_counts);
             if (unresolved_n < sample_limit) {
                 yyjson_mut_arr_add_strcpy(doc, unresolved_files, rows[i].rel_path);
             }
@@ -7042,6 +7229,16 @@ static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_s
     yyjson_mut_obj_add_val(doc, unresolved, "files", unresolved_files);
     yyjson_mut_obj_add_int(doc, unresolved, "count", unresolved_n);
     yyjson_mut_obj_add_bool(doc, unresolved, "truncated", unresolved_n > sample_limit);
+    yyjson_mut_obj_add_int(doc, unresolved, "external_count", unresolved_counts.external);
+    yyjson_mut_obj_add_int(doc, unresolved, "in_project_candidate_count",
+                           unresolved_counts.in_project);
+    if (unresolved_counts.truncated) {
+        yyjson_mut_obj_add_bool(doc, unresolved, "site_counts_truncated", true);
+    }
+    if (unresolved_counts.in_project > 0) {
+        yyjson_mut_obj_add_str(doc, unresolved, "recommended_action",
+                               "read_source_and_verify_calls");
+    }
     yyjson_mut_obj_add_val(doc, root, "unresolved_calls", unresolved);
 
     yyjson_mut_val *sk = yyjson_mut_obj(doc);
@@ -7521,7 +7718,7 @@ static bool coverage_unresolved_complete(bool have_meta, const cbm_coverage_meta
 static const char *coverage_status(const cbm_coverage_row_t *rows, int count,
                                    const char *requested_path, const char *recording_status,
                                    bool generation_matches, bool lookup_ok,
-                                   bool exact_path_verified) {
+                                   bool exact_path_verified, bool external_only) {
     if (!lookup_ok) {
         return "coverage_unavailable";
     }
@@ -7533,6 +7730,9 @@ static const char *coverage_status(const cbm_coverage_row_t *rows, int count,
         }
     }
     for (int pass = 0; pass < COVERAGE_STATUS_PASSES; pass++) {
+        if (pass == COVERAGE_STATUS_UNRESOLVED && external_only) {
+            continue;
+        }
         for (int i = 0; i < count; i++) {
             if (exact && (!rows[i].rel_path || strcmp(rows[i].rel_path, requested_path) != 0)) {
                 continue;
@@ -7697,16 +7897,21 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                                         &outside, &content_verified);
             bool exact_path_verified = have_meta && meta.hash_records_complete &&
                                        coverage_freshness_current(freshness, content_verified);
-            const char *status =
-                outside ? "outside_project"
-                        : coverage_status(rows, row_count, rel, recording_status,
-                                          generation_matches, lookup_ok, exact_path_verified);
+            unresolved_counts_t unresolved = {0};
+            bool external_only = coverage_count_unresolved_rows(rows, row_count, &unresolved) > 0;
+            const char *status = outside ? "outside_project"
+                                         : coverage_status(rows, row_count, rel, recording_status,
+                                                           generation_matches, lookup_ok,
+                                                           exact_path_verified, external_only);
             yyjson_mut_obj_add_strcpy(doc, item, "status", status);
             yyjson_mut_obj_add_strcpy(doc, item, "freshness", freshness);
             yyjson_mut_obj_add_bool(doc, item, "content_verified", content_verified);
             yyjson_mut_obj_add_strcpy(
                 doc, item, "recommended_action",
                 coverage_recommended_action(status, freshness, content_verified));
+            if (is_rust_source_path(rel) && lookup_ok) {
+                add_unresolved_coverage_counts(doc, item, &unresolved);
+            }
             yyjson_mut_val *coverage = yyjson_mut_arr(doc);
             for (int i = 0; i < row_count; i++) {
                 coverage_add_row_json(doc, coverage, &rows[i], rel, diagnostics_full);
@@ -7788,8 +7993,13 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                 coverage_add_row_json(doc, entries, &rows[i], NULL, diagnostics_full);
             }
             yyjson_mut_obj_add_val(doc, item, "entries", entries);
+            unresolved_counts_t unresolved = {0};
+            int external_only_rows = coverage_count_unresolved_rows(rows, row_count, &unresolved);
+            if (lookup_ok) {
+                add_unresolved_coverage_counts(doc, item, &unresolved);
+            }
             const char *scope_status = !lookup_ok || !generation_matches ? "coverage_unavailable"
-                                       : row_count > 0                   ? "known_gaps"
+                                       : row_count > external_only_rows  ? "known_gaps"
                                        : strcmp(recording_status, "complete") == 0
                                            ? "no_recorded_issue"
                                            : "coverage_unavailable";
@@ -9480,13 +9690,43 @@ static bool is_test_file(const char *path) {
            strncmp(path, "__tests__/", SLEN("__tests__/")) == 0;
 }
 
+typedef enum { MCP_TEST_UNKNOWN, MCP_TEST_PRODUCT, MCP_TEST_TEST } mcp_node_test_t;
+
+static mcp_node_test_t mcp_node_test_metadata(const cbm_node_t *node) {
+    if (!node->properties_json) {
+        return MCP_TEST_UNKNOWN;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *test = yyjson_obj_get(root, "is_test");
+    yyjson_val *role = yyjson_obj_get(root, "test_role");
+    mcp_node_test_t result = MCP_TEST_UNKNOWN;
+    if (yyjson_get_bool(test) || (yyjson_is_int(test) && yyjson_get_sint(test) == 1) ||
+        yyjson_equals_str(test, "true") || yyjson_equals_str(role, "case") ||
+        yyjson_equals_str(role, "suite") || yyjson_equals_str(role, "helper")) {
+        result = MCP_TEST_TEST;
+    } else if (yyjson_is_bool(test) || (yyjson_is_int(test) && yyjson_get_sint(test) == 0) ||
+               yyjson_equals_str(test, "false")) {
+        result = MCP_TEST_PRODUCT;
+    }
+    yyjson_doc_free(doc);
+    return result;
+}
+
+/* A #[cfg(test)] module can mount a file whose name looks like product code.
+ * Use the path heuristic only for older nodes without test metadata. */
+static bool trace_node_is_test(const cbm_node_t *node) {
+    mcp_node_test_t test = mcp_node_test_metadata(node);
+    return test == MCP_TEST_TEST || (test == MCP_TEST_UNKNOWN && is_test_file(node->file_path));
+}
+
 /* Filtering belongs before page-window calculation: hidden test rows must not
  * consume the caller's visible limit or become cursor watermarks. Compact the
  * owned traversal array in place while preserving canonical (hop,id) order. */
 static void trace_filter_test_rows(cbm_traverse_result_t *tr) {
     int write_index = 0;
     for (int read_index = 0; read_index < tr->visited_count; read_index++) {
-        if (is_test_file(tr->visited[read_index].node.file_path)) {
+        if (trace_node_is_test(&tr->visited[read_index].node)) {
             cbm_node_free_fields(&tr->visited[read_index].node);
             continue;
         }
@@ -9504,6 +9744,7 @@ typedef struct {
     const cbm_node_t *roots;
     int root_count;
     bool inbound;
+    bool name_resolution;
 } trace_edge_context_t;
 
 static bool trace_root_contains(const trace_edge_context_t *ctx, int64_t node_id) {
@@ -9610,6 +9851,9 @@ const char *cbm_mcp_edge_strategy_class(const char *strategy) {
     if (strcmp(strategy, "lsp_unresolved") == 0 || strcmp(strategy, "unknown") == 0) {
         return "unresolved";
     }
+    if (strcmp(strategy, "lsp_trait_name") == 0) {
+        return "name";
+    }
     if (strncmp(strategy, "lsp_", 4) == 0) {
         return "lsp";
     }
@@ -9676,21 +9920,35 @@ static bool trace_edge_evidence(const cbm_edge_info_t *edge, const char **class_
     return false;
 }
 
+static bool trace_edge_name_resolved(const cbm_edge_info_t *edge) {
+    const char *strategy = NULL;
+    double confidence;
+    return edge && edge->type && strcmp(edge->type, "CALLS") == 0 &&
+           trace_edge_evidence(edge, &strategy, &confidence) && strcmp(strategy, "name") == 0;
+}
+
+static bool trace_leg_has_name_resolution(const cbm_traverse_result_t *tr,
+                                          const trace_edge_context_t *ctx) {
+    if (!ctx || !ctx->name_resolution) {
+        return false;
+    }
+    for (int i = 0; i < tr->visited_count; i++) {
+        if (trace_edge_name_resolved(trace_predecessor_edge(ctx, &tr->visited[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* TOON table for one trace direction: callees[N]{qn,hop,...} with optional
  * risk / test / args / evidence columns. `name` is omitted (it is the qn's last
  * segment); the per-item JSON key envelope was 84% of the legacy payload. */
 static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result_t *tr,
                               bool risk_labels, bool include_tests, bool data_flow,
                               bool include_evidence, const trace_edge_context_t *edge_ctx) {
-    int visible = 0;
-    for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
-            continue;
-        }
-        visible++;
-    }
-    const char *cols[7] = {"qn", "hop"};
+    const char *cols[8] = {"qn", "hop"};
     int ncols = 2;
+    bool name_resolution = trace_leg_has_name_resolution(tr, edge_ctx);
     if (risk_labels) {
         cols[ncols++] = "risk";
     }
@@ -9705,13 +9963,11 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     if (data_flow) {
         cols[ncols++] = "args";
     }
-    cbm_tree_table_header(sb, key, visible, cols, ncols);
+    if (name_resolution) {
+        cols[ncols++] = "resolution";
+    }
+    cbm_tree_table_header(sb, key, tr->visited_count, cols, ncols);
     for (int i = 0; i < tr->visited_count; i++) {
-        const char *fp = tr->visited[i].node.file_path;
-        bool test = is_test_file(fp);
-        if (!include_tests && test) {
-            continue;
-        }
         cbm_tree_row_begin(sb);
         cbm_tree_cell_str(sb, tr->visited[i].node.qualified_name, true);
         cbm_tree_cell_int(sb, tr->visited[i].hop, false);
@@ -9719,9 +9975,9 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
             cbm_tree_cell_str(sb, cbm_risk_label(cbm_hop_to_risk(tr->visited[i].hop)), false);
         }
         if (include_tests) {
-            cbm_tree_cell_bool(sb, test, false);
+            cbm_tree_cell_bool(sb, trace_node_is_test(&tr->visited[i].node), false);
         }
-        const cbm_edge_info_t *predecessor = (data_flow || include_evidence)
+        const cbm_edge_info_t *predecessor = (data_flow || include_evidence || name_resolution)
                                                  ? trace_predecessor_edge(edge_ctx, &tr->visited[i])
                                                  : NULL;
         if (include_evidence) {
@@ -9749,6 +10005,9 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
             } else {
                 cbm_tree_cell_str(sb, "", false);
             }
+        }
+        if (name_resolution) {
+            cbm_tree_cell_str(sb, trace_edge_name_resolved(predecessor) ? "name" : "-", false);
         }
         cbm_tree_row_end(sb);
     }
@@ -9868,6 +10127,162 @@ static int node_hop_cmp_hop_id(const void *pa, const void *pb) {
     return 0;
 }
 
+static bool trace_is_rust_method(const cbm_node_t *node) {
+    return is_rust_source_path(node->file_path) && node->label &&
+           strcmp(node->label, "Method") == 0;
+}
+
+static bool trace_is_rust_override(const cbm_edge_t *edge) {
+    const char *properties = edge->properties_json;
+    yyjson_doc *doc = properties ? yyjson_read(properties, strlen(properties), 0) : NULL;
+    const char *kind =
+        doc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "kind")) : NULL;
+    bool matches = kind && strcmp(kind, "rust_trait") == 0;
+    yyjson_doc_free(doc);
+    return matches;
+}
+
+/* A bare name may select one Rust trait and its implementations. The exact
+ * OVERRIDE links must place every match in the same family. */
+static bool trace_is_rust_trait_family(cbm_store_t *store, const cbm_node_t *nodes, int count) {
+    int64_t declaration = 0;
+    int64_t common_contract = 0;
+    for (int i = 0; i < count; i++) {
+        if (!trace_is_rust_method(&nodes[i])) {
+            return false;
+        }
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        int rc = cbm_store_find_edges_by_source_type(store, nodes[i].id, "OVERRIDE", &edges,
+                                                     &edge_count);
+        int64_t contract = 0;
+        for (int e = 0; rc == CBM_STORE_OK && e < edge_count; e++) {
+            if (!trace_is_rust_override(&edges[e])) {
+                continue;
+            }
+            if (contract && contract != edges[e].target_id) {
+                rc = CBM_STORE_ERR;
+                break;
+            }
+            contract = edges[e].target_id;
+        }
+        cbm_store_free_edges(edges, edge_count);
+        if (rc != CBM_STORE_OK) {
+            return false;
+        }
+        if (contract) {
+            if (common_contract && common_contract != contract) {
+                return false;
+            }
+            common_contract = contract;
+        } else {
+            if (declaration) {
+                return false;
+            }
+            declaration = nodes[i].id;
+        }
+    }
+    return declaration && common_contract == declaration;
+}
+
+typedef struct {
+    const cbm_node_t *nodes;
+    cbm_node_t *owned;
+    int count;
+    int primary_count;
+    int capacity;
+    bool truncated;
+} trace_inbound_roots_t;
+
+static void trace_inbound_roots_free(trace_inbound_roots_t *roots) {
+    if (!roots->owned) {
+        return;
+    }
+    for (int i = roots->primary_count; i < roots->count; i++) {
+        cbm_node_free_fields(&roots->owned[i]);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, roots->owned);
+}
+
+static int trace_append_rust_alias(cbm_store_t *store, trace_inbound_roots_t *roots, int64_t id,
+                                   const char *project, bool include_tests) {
+    for (int i = 0; i < roots->count; i++) {
+        if (roots->nodes[i].id == id) {
+            return CBM_STORE_OK;
+        }
+    }
+    if (roots->count >= MCP_BFS_LIMIT_MAX) {
+        roots->truncated = true;
+        return CBM_STORE_OK;
+    }
+    cbm_node_t alias = {0};
+    int rc = cbm_store_find_node_by_id(store, id, &alias);
+    if (rc != CBM_STORE_OK) {
+        return rc;
+    }
+    if (!trace_is_rust_method(&alias) || !project || !alias.project ||
+        strcmp(alias.project, project) != 0 || (!include_tests && trace_node_is_test(&alias))) {
+        cbm_node_free_fields(&alias);
+        return CBM_STORE_OK;
+    }
+    if (roots->count == roots->capacity) {
+        bool first_alias = roots->owned == NULL;
+        int capacity = roots->capacity * 2;
+        if (capacity > MCP_BFS_LIMIT_MAX) {
+            capacity = MCP_BFS_LIMIT_MAX;
+        }
+        cbm_node_t *nodes =
+            cbm_realloc(CBM_MEM_CLASS_STORE, roots->owned, (size_t)capacity * sizeof(*nodes));
+        if (!nodes) {
+            cbm_node_free_fields(&alias);
+            return CBM_STORE_ERR;
+        }
+        if (first_alias) {
+            memcpy(nodes, roots->nodes, (size_t)roots->count * sizeof(*nodes));
+        }
+        roots->owned = nodes;
+        roots->nodes = nodes;
+        roots->capacity = capacity;
+    }
+    roots->owned[roots->count++] = alias;
+    return CBM_STORE_OK;
+}
+
+static int trace_append_rust_overrides(cbm_store_t *store, trace_inbound_roots_t *roots,
+                                       const cbm_node_t *node, bool implementations,
+                                       bool include_tests) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int rc = implementations
+                 ? cbm_store_find_edges_by_target_type(store, node->id, "OVERRIDE", &edges, &count)
+                 : cbm_store_find_edges_by_source_type(store, node->id, "OVERRIDE", &edges, &count);
+    for (int i = 0; rc == CBM_STORE_OK && i < count; i++) {
+        if (trace_is_rust_override(&edges[i])) {
+            int64_t id = implementations ? edges[i].source_id : edges[i].target_id;
+            rc = trace_append_rust_alias(store, roots, id, node->project, include_tests);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    return rc;
+}
+
+/* Only expand original roots. An implementation can share its declaration's
+ * calls without inheriting typed calls to its siblings. */
+static int trace_expand_rust_inbound_roots(cbm_store_t *store, const cbm_node_t *nodes, int count,
+                                           bool include_tests, trace_inbound_roots_t *roots) {
+    int rc = CBM_STORE_OK;
+    for (int i = 0; rc == CBM_STORE_OK && i < count; i++) {
+        if (!trace_is_rust_method(&nodes[i])) {
+            continue;
+        }
+        rc = trace_append_rust_overrides(store, roots, &nodes[i], true, include_tests);
+        if (rc == CBM_STORE_OK) {
+            rc = trace_append_rust_overrides(store, roots, &nodes[i], false, include_tests);
+        }
+    }
+    return rc;
+}
+
 /* BFS from EVERY node sharing the resolved name and merge the results, so the
  * caller/callee set is complete even when one logical symbol is represented by
  * more than one graph node — e.g. a real .ts implementation plus an ambient
@@ -9877,14 +10292,18 @@ static int node_hop_cmp_hop_id(const void *pa, const void *pb) {
  * under an explicit edge_limit for data-flow/evidence output. Ownership of all
  * heap fields transfers into *out, freed by cbm_store_traverse_free. */
 static int bfs_union_same_name(cbm_store_t *store, const cbm_node_t *nodes, int node_count,
-                               const char *direction, const char **edge_types, int edge_type_count,
-                               int depth, int limit, int edge_limit, cbm_traverse_result_t *out) {
+                               int primary_count, const char *direction, const char **edge_types,
+                               int edge_type_count, int depth, int limit, int edge_limit,
+                               cbm_traverse_result_t *out) {
     memset(out, 0, sizeof(*out));
     int vcap = 0, ecap = 0;
     for (int k = 0; k < node_count; k++) {
         cbm_traverse_result_t tr = {0};
-        int bfs_rc = cbm_store_bfs_with_edge_limit(store, nodes[k].id, direction, edge_types,
-                                                   edge_type_count, depth, limit, edge_limit, &tr);
+        const char *calls = "CALLS";
+        bool alias = k >= primary_count;
+        int bfs_rc = cbm_store_bfs_with_edge_limit(
+            store, nodes[k].id, direction, alias ? &calls : edge_types, alias ? 1 : edge_type_count,
+            depth, limit, edge_limit, &tr);
         if (bfs_rc != CBM_STORE_OK) {
             cbm_store_traverse_free(&tr);
             cbm_store_traverse_free(out);
@@ -10038,7 +10457,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
         return;
     }
     cbm_da_push(frontier, id);
-    if (include_tests || !is_test_file(impl.file_path)) {
+    if (include_tests || !trace_node_is_test(&impl)) {
         trace_possible_t item = {.contract = contract, .impl = impl};
         int before = out->items.count;
         cbm_da_push(&out->items, item);
@@ -10414,6 +10833,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
     yyjson_mut_obj_add_str(doc, leg, "qn_rule",
                            "qn = qn_prefix == \"\" ? name : qn_prefix + \".\" + name");
     yyjson_mut_val *cols = yyjson_mut_arr(doc);
+    bool name_resolution = trace_leg_has_name_resolution(tr, edge_ctx);
     yyjson_mut_arr_add_str(doc, cols, "name");
     yyjson_mut_arr_add_str(doc, cols, "hop");
     if (risk_labels) {
@@ -10432,15 +10852,15 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
     if (data_flow) {
         yyjson_mut_arr_add_str(doc, cols, "args");
     }
+    if (name_resolution) {
+        yyjson_mut_arr_add_str(doc, cols, "resolution");
+    }
     yyjson_mut_obj_add_val(doc, leg, "cols", cols);
     yyjson_mut_val *groups = yyjson_mut_arr(doc);
     yyjson_mut_val *cur_rows = NULL;
     char *cur_group = NULL;
     bool have_group = false;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
-            continue;
-        }
         const char *qn =
             tr->visited[i].node.qualified_name ? tr->visited[i].node.qualified_name : "";
         size_t plen = sg_qn_prefix_len(qn, tr->visited[i].node.name);
@@ -10465,9 +10885,9 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             yyjson_mut_arr_add_str(doc, row, cbm_risk_label(cbm_hop_to_risk(tr->visited[i].hop)));
         }
         if (include_tests) {
-            yyjson_mut_arr_add_bool(doc, row, is_test_file(tr->visited[i].node.file_path));
+            yyjson_mut_arr_add_bool(doc, row, trace_node_is_test(&tr->visited[i].node));
         }
-        const cbm_edge_info_t *predecessor = (data_flow || include_evidence)
+        const cbm_edge_info_t *predecessor = (data_flow || include_evidence || name_resolution)
                                                  ? trace_predecessor_edge(edge_ctx, &tr->visited[i])
                                                  : NULL;
         if (include_evidence) {
@@ -10503,6 +10923,13 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
                 yyjson_mut_arr_add_str(doc, row, "");
             }
         }
+        if (name_resolution) {
+            if (trace_edge_name_resolved(predecessor)) {
+                yyjson_mut_arr_add_str(doc, row, "name");
+            } else {
+                yyjson_mut_arr_add_null(doc, row);
+            }
+        }
         yyjson_mut_arr_add_val(cur_rows, row);
     }
     free(cur_group);
@@ -10530,36 +10957,24 @@ static int tree_hop_cmp_qn(const void *pa, const void *pb) {
 static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result_t *tr,
                               bool include_tests, bool include_evidence,
                               const trace_edge_context_t *edge_ctx) {
-    int visible = 0;
-    for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
-            continue;
-        }
-        visible++;
-    }
+    int visible = tr->visited_count;
+    bool name_resolution = trace_leg_has_name_resolution(tr, edge_ctx);
     char buf[CBM_SZ_256];
     snprintf(buf, sizeof(buf),
-             "%s: %d  (rows: name hop%s%s; qn = group prefix empty ? "
+             "%s: %d  (rows: name hop%s%s%s; qn = group prefix empty ? "
              "name : prefix + \".\" + name; \"\" marks empty prefix)\n",
              key, visible, include_tests ? " test" : "",
-             include_evidence ? " strategy confidence" : "");
+             include_evidence ? " strategy confidence" : "", name_resolution ? " resolution" : "");
     cbm_sb_append(sb, buf);
-    cbm_node_hop_t *ordered = visible > 0 ? malloc((size_t)visible * sizeof(*ordered)) : NULL;
+    cbm_node_hop_t *ordered =
+        visible > 0 ? cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)visible * sizeof(*ordered)) : NULL;
     bool ordered_owned = ordered != NULL;
-    int ordered_count = 0;
-    for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
-            continue;
-        }
-        if (ordered) {
-            ordered[ordered_count++] = tr->visited[i];
-        }
-    }
-    if (!ordered && tr->visited_count > 0) {
-        /* The caller already applied the test filter; in the allocation
-         * failure path retain lossless rows in canonical order. */
+    int ordered_count = visible;
+    if (ordered) {
+        memcpy(ordered, tr->visited, (size_t)visible * sizeof(*ordered));
+    } else {
+        /* Retain lossless rows in canonical order if allocation fails. */
         ordered = tr->visited;
-        ordered_count = tr->visited_count;
     }
     if (ordered_count > 1) {
         qsort(ordered, (size_t)ordered_count, sizeof(*ordered), tree_hop_cmp_qn);
@@ -10582,12 +10997,13 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
         cbm_tree_cell_str(sb, plen ? qn + plen + 1 : qn, true);
         cbm_tree_cell_int(sb, ordered[i].hop, false);
         if (include_tests) {
-            cbm_tree_cell_bool(sb, is_test_file(ordered[i].node.file_path), false);
+            cbm_tree_cell_bool(sb, trace_node_is_test(&ordered[i].node), false);
         }
         const char *ev_class = NULL;
         double ev_conf = -1.0;
-        const cbm_edge_info_t *predecessor =
-            include_evidence ? trace_predecessor_edge(edge_ctx, &ordered[i]) : NULL;
+        const cbm_edge_info_t *predecessor = (include_evidence || name_resolution)
+                                                 ? trace_predecessor_edge(edge_ctx, &ordered[i])
+                                                 : NULL;
         if (include_evidence && trace_edge_evidence(predecessor, &ev_class, &ev_conf)) {
             cbm_tree_cell_str(sb, ev_class, false);
             if (ev_conf >= 0.0) {
@@ -10602,11 +11018,14 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
             cbm_tree_cell_str(sb, "-", false);
             cbm_tree_cell_str(sb, "-", false);
         }
+        if (name_resolution) {
+            cbm_tree_cell_str(sb, trace_edge_name_resolved(predecessor) ? "name" : "-", false);
+        }
         cbm_tree_row_end(sb);
     }
     free(cur_group);
     if (ordered_owned) {
-        free(ordered);
+        cbm_free(CBM_MEM_CLASS_STORE, ordered);
     }
 }
 
@@ -10688,6 +11107,8 @@ static int clamp_mcp_depth(int depth, const char *tool) {
 typedef struct {
     const cbm_node_t *roots;
     int root_count;
+    const cbm_node_t *inbound_roots;
+    int inbound_root_count;
     const cbm_traverse_result_t *outbound;
     const cbm_traverse_result_t *inbound;
     bool include_tests;
@@ -10696,31 +11117,50 @@ typedef struct {
 } trace_coverage_scope_t;
 
 typedef struct {
+    unresolved_counts_t counts;
+    bool has_rust_nodes;
+    bool unknown;
+} trace_leg_coverage_t;
+
+typedef struct {
     cbm_store_t *store;
     const char *project;
     CBMHashTable *callers;
     CBMHashTable *targets;
-    bool unresolved_out;
-    bool unresolved_in;
+    CBMHashTable *target_names;
+    bool include_tests;
+    trace_leg_coverage_t out;
+    trace_leg_coverage_t in;
 } trace_coverage_match_t;
 
-static bool trace_coverage_add_node(CBMHashTable *table, const cbm_node_t *node) {
+static bool trace_coverage_add_node(CBMHashTable *table, CBMHashTable *names,
+                                    const cbm_node_t *node, trace_leg_coverage_t *leg) {
     if (!table || !node->qualified_name) {
         return true;
     }
     cbm_ht_set(table, node->qualified_name, (void *)node);
+    if (is_rust_source_path(node->file_path)) {
+        leg->has_rust_nodes = true;
+        if (names && node->name && node->name[0]) {
+            cbm_ht_set(names, node->name, (void *)node);
+            if (!cbm_ht_has(names, node->name)) {
+                return false;
+            }
+        }
+    }
     return cbm_ht_has(table, node->qualified_name);
 }
 
-static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_result_t *tr,
-                                       bool include_tests) {
+static bool trace_coverage_add_visited(CBMHashTable *table, CBMHashTable *names,
+                                       const cbm_traverse_result_t *tr, bool include_tests,
+                                       trace_leg_coverage_t *leg) {
     if (!table) {
         return true;
     }
     for (int i = 0; i < tr->visited_count; i++) {
         const cbm_node_t *node = &tr->visited[i].node;
-        if ((include_tests || !is_test_file(node->file_path)) &&
-            !trace_coverage_add_node(table, node)) {
+        if ((include_tests || !trace_node_is_test(node)) &&
+            !trace_coverage_add_node(table, names, node, leg)) {
             return false;
         }
     }
@@ -10730,13 +11170,20 @@ static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_r
 static bool trace_coverage_build_sets(trace_coverage_match_t *match,
                                       const trace_coverage_scope_t *scope) {
     for (int i = 0; i < scope->root_count; i++) {
-        if (!trace_coverage_add_node(match->callers, &scope->roots[i]) ||
-            !trace_coverage_add_node(match->targets, &scope->roots[i])) {
+        if (!trace_coverage_add_node(match->callers, NULL, &scope->roots[i], &match->out)) {
             return false;
         }
     }
-    return trace_coverage_add_visited(match->callers, scope->outbound, scope->include_tests) &&
-           trace_coverage_add_visited(match->targets, scope->inbound, scope->include_tests);
+    for (int i = 0; i < scope->inbound_root_count; i++) {
+        if (!trace_coverage_add_node(match->targets, match->target_names, &scope->inbound_roots[i],
+                                     &match->in)) {
+            return false;
+        }
+    }
+    return trace_coverage_add_visited(match->callers, NULL, scope->outbound, scope->include_tests,
+                                      &match->out) &&
+           trace_coverage_add_visited(match->targets, match->target_names, scope->inbound,
+                                      scope->include_tests, &match->in);
 }
 
 static bool trace_coverage_may_target_project(const trace_coverage_match_t *match,
@@ -10760,8 +11207,8 @@ static bool trace_coverage_may_target_project(const trace_coverage_match_t *matc
     return possible;
 }
 
-static void trace_coverage_match_site(trace_coverage_match_t *match, const char *rel_path,
-                                      yyjson_val *site) {
+static void trace_coverage_match_outbound_site(trace_coverage_match_t *match, const char *rel_path,
+                                               yyjson_val *site) {
     const char *caller = yyjson_get_str(yyjson_obj_get(site, "caller"));
     const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
     const cbm_node_t *caller_node =
@@ -10770,28 +11217,97 @@ static void trace_coverage_match_site(trace_coverage_match_t *match, const char 
     /* The producer joins the exact byte span to the extractor's innermost
      * caller. Check its file and source range too; never match a containing
      * factory merely because its range overlaps. */
-    if (caller_node && caller_node->file_path && strcmp(caller_node->file_path, rel_path) == 0 &&
-        (line <= 0 || (line >= caller_node->start_line && line <= caller_node->end_line)) &&
-        trace_coverage_may_target_project(match, leaf)) {
-        match->unresolved_out = true;
+    if (!caller_node || !caller_node->file_path || strcmp(caller_node->file_path, rel_path) != 0 ||
+        (line > 0 && (line < caller_node->start_line || line > caller_node->end_line))) {
+        return;
+    }
+    switch (unresolved_site_class(site)) {
+    case UNRESOLVED_EXTERNAL:
+        match->out.counts.external++;
+        break;
+    case UNRESOLVED_IN_PROJECT_CANDIDATE:
+        match->out.counts.in_project++;
+        match->out.unknown = true;
+        break;
+    case UNRESOLVED_UNCLASSIFIED:
+        if (!match->out.unknown && trace_coverage_may_target_project(match, leaf)) {
+            match->out.unknown = true;
+        }
+        break;
     }
 }
 
-static void trace_coverage_match_row(trace_coverage_match_t *match, const cbm_coverage_row_t *row) {
-    yyjson_doc *detail = yyjson_read(row->detail, strlen(row->detail), 0);
+static bool trace_coverage_has_target(const trace_coverage_match_t *match, yyjson_val *site) {
+    const char *qn = yyjson_get_str(yyjson_obj_get(site, "candidate"));
+    if (qn && cbm_ht_has(match->targets, qn)) {
+        return true;
+    }
+    yyjson_val *candidates = yyjson_obj_get(site, "candidates");
+    size_t index, count;
+    yyjson_val *entry;
+    yyjson_arr_foreach(candidates, index, count, entry) {
+        qn = yyjson_get_str(entry);
+        if (qn && cbm_ht_has(match->targets, qn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool trace_coverage_site_is_test(trace_coverage_match_t *match, yyjson_val *site,
+                                        const char *rel_path) {
+    if (match->include_tests) {
+        return false;
+    }
+    const char *qn = yyjson_get_str(yyjson_obj_get(site, "caller"));
+    cbm_node_t node = {0};
+    if (qn && cbm_store_find_node_by_qn(match->store, match->project, qn, &node) == CBM_STORE_OK) {
+        bool is_test = trace_node_is_test(&node);
+        cbm_node_free_fields(&node);
+        return is_test;
+    }
+    cbm_node_t file = {.file_path = rel_path};
+    return trace_node_is_test(&file);
+}
+
+static void trace_coverage_match_inbound_site(trace_coverage_match_t *match, const char *rel_path,
+                                              yyjson_val *site) {
+    unresolved_class_t classification = unresolved_site_class(site);
+    if (classification == UNRESOLVED_EXTERNAL) {
+        const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
+        if (leaf && cbm_ht_has(match->target_names, leaf) &&
+            !trace_coverage_site_is_test(match, site, rel_path)) {
+            match->in.counts.external++;
+        }
+    } else if (classification == UNRESOLVED_IN_PROJECT_CANDIDATE &&
+               trace_coverage_has_target(match, site) &&
+               !trace_coverage_site_is_test(match, site, rel_path)) {
+        match->in.counts.in_project++;
+        match->in.unknown = true;
+    }
+}
+
+static void trace_coverage_match_row(trace_coverage_match_t *match, const cbm_coverage_row_t *row,
+                                     bool inbound) {
+    trace_leg_coverage_t *leg = inbound ? &match->in : &match->out;
+    yyjson_doc *detail = row->detail ? yyjson_read(row->detail, strlen(row->detail), 0) : NULL;
     yyjson_val *sites = detail ? yyjson_doc_get_root(detail) : NULL;
     if (!yyjson_is_arr(sites)) {
-        match->unresolved_out = true;
+        leg->unknown = true;
+        leg->counts.truncated = true;
     } else {
         size_t idx;
         size_t max;
         yyjson_val *site;
         yyjson_arr_foreach(sites, idx, max, site) {
-            if (!yyjson_is_obj(site) || yyjson_get_bool(yyjson_obj_get(site, "truncated"))) {
-                match->unresolved_out = true;
-                break;
+            if (unresolved_site_is_incomplete(site)) {
+                leg->unknown = true;
+                leg->counts.truncated = true;
+            } else if (inbound) {
+                trace_coverage_match_inbound_site(match, row->rel_path, site);
+            } else {
+                trace_coverage_match_outbound_site(match, row->rel_path, site);
             }
-            trace_coverage_match_site(match, row->rel_path, site);
         }
     }
     if (detail) {
@@ -10810,7 +11326,8 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
     const cbm_node_t *caller = value;
     trace_coverage_query_t *query = userdata;
     const char *path = caller->file_path;
-    if (!query->ok || query->match->unresolved_out || !path || cbm_ht_has(query->files, path)) {
+    if (!query->ok || (query->match->out.unknown && !query->match->out.has_rust_nodes) || !path ||
+        cbm_ht_has(query->files, path)) {
         return;
     }
     cbm_ht_set(query->files, path, value);
@@ -10823,7 +11340,7 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
     query->ok = cbm_store_coverage_get_unresolved_path(query->match->store, query->match->project,
                                                        path, &rows, &count) == CBM_STORE_OK;
     for (int i = 0; query->ok && i < count; i++) {
-        trace_coverage_match_row(query->match, &rows[i]);
+        trace_coverage_match_row(query->match, &rows[i], false);
     }
     cbm_store_free_coverage(rows, count);
 }
@@ -10831,12 +11348,57 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
 static void trace_coverage_query_candidate(const char *key, void *value, void *userdata) {
     (void)value;
     trace_coverage_query_t *query = userdata;
-    if (!query->ok || query->match->unresolved_in) {
+    if (!query->ok || query->match->in.unknown) {
         return;
     }
     query->ok =
         cbm_store_coverage_has_unresolved_candidate(query->match->store, query->match->project, key,
-                                                    &query->match->unresolved_in) == CBM_STORE_OK;
+                                                    &query->match->in.unknown) == CBM_STORE_OK;
+}
+
+static void trace_coverage_free_path(const char *key, void *value, void *userdata) {
+    (void)key;
+    (void)userdata;
+    cbm_free(CBM_MEM_CLASS_STORE, value);
+}
+
+/* cbm_ht_iter_fn requires void *value; this callback reads it through a const pointer. */
+// cppcheck-suppress constParameterCallback
+static void trace_coverage_query_rust_target(const char *key, void *value, void *userdata) {
+    const cbm_node_t *target = value;
+    trace_coverage_query_t *query = userdata;
+    if (!query->ok || !is_rust_source_path(target->file_path)) {
+        return;
+    }
+    const char *leaf = target->name;
+    if (!leaf || cbm_ht_get(query->match->target_names, leaf) != target) {
+        /* One representative per leaf reads the external-name index. */
+        leaf = "";
+    }
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    query->ok =
+        cbm_store_coverage_get_classified_unresolved_target(
+            query->match->store, query->match->project, key, leaf, &rows, &count) == CBM_STORE_OK;
+    for (int i = 0; query->ok && i < count; i++) {
+        const char *path = rows[i].rel_path;
+        if (cbm_ht_has(query->files, path)) {
+            continue;
+        }
+        char *kept_path = cbm_mem_strdup(CBM_MEM_CLASS_STORE, path);
+        if (!kept_path) {
+            query->ok = false;
+            break;
+        }
+        cbm_ht_set(query->files, kept_path, kept_path);
+        if (!cbm_ht_has(query->files, kept_path)) {
+            cbm_free(CBM_MEM_CLASS_STORE, kept_path);
+            query->ok = false;
+            break;
+        }
+        trace_coverage_match_row(query->match, &rows[i], true);
+    }
+    cbm_store_free_coverage(rows, count);
 }
 
 static bool trace_coverage_query_evidence(trace_coverage_match_t *match,
@@ -10853,6 +11415,15 @@ static bool trace_coverage_query_evidence(trace_coverage_match_t *match,
     if (scope->do_inbound) {
         cbm_ht_foreach(match->targets, trace_coverage_query_candidate, &query);
     }
+    if (query.ok && match->in.has_rust_nodes) {
+        query.files = cbm_ht_create(0);
+        if (!query.files) {
+            return false;
+        }
+        cbm_ht_foreach(match->targets, trace_coverage_query_rust_target, &query);
+        cbm_ht_foreach(query.files, trace_coverage_free_path, NULL);
+        cbm_ht_free(query.files);
+    }
     return query.ok;
 }
 
@@ -10868,22 +11439,65 @@ static bool trace_coverage_meta_available(cbm_store_t *store, const char *projec
 
 static void trace_call_coverage(cbm_store_t *store, const char *project,
                                 const trace_coverage_scope_t *scope, bool includes_calls,
-                                bool *unresolved_out, bool *unresolved_in) {
+                                trace_leg_coverage_t *out, trace_leg_coverage_t *in) {
     if (!includes_calls) {
         return;
     }
     trace_coverage_match_t match = {.store = store,
                                     .project = project,
                                     .callers = scope->do_outbound ? cbm_ht_create(0) : NULL,
-                                    .targets = scope->do_inbound ? cbm_ht_create(0) : NULL};
-    bool ok = trace_coverage_meta_available(store, project) &&
-              (!scope->do_outbound || match.callers) && (!scope->do_inbound || match.targets) &&
-              trace_coverage_build_sets(&match, scope) &&
-              trace_coverage_query_evidence(&match, scope);
-    *unresolved_out = ok ? match.unresolved_out : scope->do_outbound;
-    *unresolved_in = ok ? match.unresolved_in : scope->do_inbound;
+                                    .targets = scope->do_inbound ? cbm_ht_create(0) : NULL,
+                                    .target_names = scope->do_inbound ? cbm_ht_create(0) : NULL,
+                                    .include_tests = scope->include_tests};
+    bool ok =
+        trace_coverage_meta_available(store, project) && (!scope->do_outbound || match.callers) &&
+        (!scope->do_inbound || (match.targets && match.target_names)) &&
+        trace_coverage_build_sets(&match, scope) && trace_coverage_query_evidence(&match, scope);
+    *out = ok ? match.out : (trace_leg_coverage_t){.unknown = scope->do_outbound};
+    *in = ok ? match.in : (trace_leg_coverage_t){.unknown = scope->do_inbound};
     cbm_ht_free(match.callers);
     cbm_ht_free(match.targets);
+    cbm_ht_free(match.target_names);
+}
+
+static void trace_coverage_tree(cbm_sb_t *sb, const trace_leg_coverage_t *coverage, bool inbound) {
+    if (!coverage->has_rust_nodes) {
+        return;
+    }
+    cbm_tree_scalar_int(
+        sb, inbound ? "unresolved_callers_external_count" : "unresolved_callees_external_count",
+        coverage->counts.external);
+    cbm_tree_scalar_int(sb,
+                        inbound ? "unresolved_callers_in_project_candidate_count"
+                                : "unresolved_callees_in_project_candidate_count",
+                        coverage->counts.in_project);
+    if (coverage->counts.truncated) {
+        cbm_tree_scalar_bool(sb,
+                             inbound ? "unresolved_callers_counts_truncated"
+                                     : "unresolved_callees_counts_truncated",
+                             true);
+    }
+}
+
+static void trace_coverage_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                const trace_leg_coverage_t *coverage, bool inbound) {
+    if (!coverage->has_rust_nodes) {
+        return;
+    }
+    yyjson_mut_obj_add_int(doc, root,
+                           inbound ? "unresolved_callers_external_count"
+                                   : "unresolved_callees_external_count",
+                           coverage->counts.external);
+    yyjson_mut_obj_add_int(doc, root,
+                           inbound ? "unresolved_callers_in_project_candidate_count"
+                                   : "unresolved_callees_in_project_candidate_count",
+                           coverage->counts.in_project);
+    if (coverage->counts.truncated) {
+        yyjson_mut_obj_add_bool(doc, root,
+                                inbound ? "unresolved_callers_counts_truncated"
+                                        : "unresolved_callees_counts_truncated",
+                                true);
+    }
 }
 
 enum { TRACE_RECURSION_FLAG_COUNT = 2 };
@@ -10984,6 +11598,11 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     bool risk_labels = cbm_mcp_get_bool_arg(args, "risk_labels");
     bool include_tests = cbm_mcp_get_bool_arg(args, "include_tests");
     bool include_overrides = cbm_mcp_get_bool_arg(args, "include_overrides");
+    bool include_unresolved = cbm_mcp_get_bool_arg(args, "include_unresolved");
+    int unres_offset = cbm_mcp_get_int_arg(args, "unresolved_offset", 0);
+    if (unres_offset < 0) {
+        unres_offset = 0;
+    }
     /* Off by default: two extra columns on every row is exactly the kind of
      * inflation the tree format exists to avoid. Opt in when you need to judge
      * whether an edge is trustworthy. */
@@ -11149,12 +11768,32 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         return result;
     }
 
+    /* Edge types: explicit > mode-based > default */
+    const char *edge_types[MCP_COL_16];
+    int edge_type_count = 0;
+    yyjson_doc *et_doc_keep = resolve_trace_edge_types(args, mode, edge_types, &edge_type_count);
+    bool trace_includes_calls = false;
+    for (int i = 0; i < edge_type_count; i++) {
+        if (strcmp(edge_types[i], "CALLS") == 0) {
+            trace_includes_calls = true;
+            break;
+        }
+    }
+    bool do_outbound = strcmp(direction, "outbound") == 0 || strcmp(direction, "both") == 0;
+    bool do_inbound = strcmp(direction, "inbound") == 0 || strcmp(direction, "both") == 0;
+    int rust_inbound_methods = 0;
+    for (int i = 0; do_inbound && trace_includes_calls && i < node_count; i++) {
+        rust_inbound_methods += trace_is_rust_method(&nodes[i]);
+    }
+    bool rust_inbound = rust_inbound_methods > 0;
+
     /* Disambiguate same-named matches: prefer the real definition, and report
      * ambiguity (rather than silently tracing nodes[0]) on a genuine tie — e.g.
      * a C main() vs a same-named shell-script main(). */
     bool trace_ambiguous = false;
-    int sel = pick_resolved_node(nodes, node_count, &trace_ambiguous);
-    if (trace_ambiguous) {
+    (void)pick_resolved_node(nodes, node_count, &trace_ambiguous);
+    if ((trace_ambiguous || rust_inbound_methods > 1) &&
+        !(rust_inbound && trace_is_rust_trait_family(store, nodes, node_count))) {
         char *result = snippet_suggestions(func_name, nodes, node_count);
         free(func_name);
         free(project);
@@ -11162,6 +11801,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         free(mode);
         free(param_name);
         cbm_store_free_nodes(nodes, node_count);
+        yyjson_doc_free(et_doc_keep);
         return result;
     }
 
@@ -11171,45 +11811,42 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     bool trace_legacy_json = trace_format && strcmp(trace_format, "json") == 0;
     free(trace_format);
 
-    /* Edge types: explicit > mode-based > default */
-    const char *edge_types[MCP_COL_16];
-    int edge_type_count = 0;
-    yyjson_doc *et_doc_keep = resolve_trace_edge_types(args, mode, edge_types, &edge_type_count);
-
     /* Run BFS for each requested direction.
      * IMPORTANT: emitters borrow node-string pointers — traversal results
      * must stay alive until after serialization. */
-    bool do_outbound = strcmp(direction, "outbound") == 0 || strcmp(direction, "both") == 0;
-    bool do_inbound = strcmp(direction, "inbound") == 0 || strcmp(direction, "both") == 0;
-
     cbm_traverse_result_t tr_out = {0};
     cbm_traverse_result_t tr_in = {0};
+    trace_inbound_roots_t inbound_roots = {
+        .nodes = nodes, .count = node_count, .primary_count = node_count, .capacity = node_count};
 
     bool data_flow = mode && strcmp(mode, "data_flow") == 0;
     bool need_edge_data = data_flow || include_evidence;
     int edge_data_limit = need_edge_data ? MCP_BFS_LIMIT_MAX : 0;
-
-    (void)sel; /* union across all same-name nodes — see bfs_union_same_name (#546) */
 
     /* Traverse with the SAFETY ceiling (not the page size): the recursive CTE
      * enumerates the full depth-bounded reachable set regardless of LIMIT, so
      * materializing up to MCP_BFS_LIMIT_MAX rows costs the same traversal —
      * and gives exact totals plus the rows every later page needs. The page
      * size (trace_limit) only bounds what THIS response emits. */
-    int traversal_rc = CBM_STORE_OK;
-    if (do_outbound) {
-        traversal_rc =
-            bfs_union_same_name(store, nodes, node_count, "outbound", edge_types, edge_type_count,
-                                depth, MCP_BFS_LIMIT_MAX, edge_data_limit, &tr_out);
+    int traversal_rc = rust_inbound ? trace_expand_rust_inbound_roots(store, nodes, node_count,
+                                                                      include_tests, &inbound_roots)
+                                    : CBM_STORE_OK;
+    if (traversal_rc == CBM_STORE_OK && do_outbound) {
+        traversal_rc = bfs_union_same_name(store, nodes, node_count, node_count, "outbound",
+                                           edge_types, edge_type_count, depth, MCP_BFS_LIMIT_MAX,
+                                           edge_data_limit, &tr_out);
     }
     if (traversal_rc == CBM_STORE_OK && do_inbound) {
         traversal_rc =
-            bfs_union_same_name(store, nodes, node_count, "inbound", edge_types, edge_type_count,
-                                depth, MCP_BFS_LIMIT_MAX, edge_data_limit, &tr_in);
+            bfs_union_same_name(store, inbound_roots.nodes, inbound_roots.count, node_count,
+                                "inbound", edge_types, edge_type_count, depth, MCP_BFS_LIMIT_MAX,
+                                rust_inbound ? MCP_BFS_LIMIT_MAX : edge_data_limit, &tr_in);
+        tr_in.truncated = tr_in.truncated || inbound_roots.truncated;
     }
     if (traversal_rc != CBM_STORE_OK) {
         cbm_store_traverse_free(&tr_out);
         cbm_store_traverse_free(&tr_in);
+        trace_inbound_roots_free(&inbound_roots);
         cbm_store_free_nodes(nodes, node_count);
         free(func_name);
         free(project);
@@ -11245,6 +11882,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         if (watermark_next == CBM_NOT_FOUND) {
             cbm_store_traverse_free(&tr_out);
             cbm_store_traverse_free(&tr_in);
+            trace_inbound_roots_free(&inbound_roots);
             cbm_store_free_nodes(nodes, node_count);
             free(func_name);
             free(project);
@@ -11289,13 +11927,6 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     bool optional_fields_omitted = false;
     char *json = NULL;
 
-    bool trace_includes_calls = false;
-    for (int i = 0; i < edge_type_count; i++) {
-        if (strcmp(edge_types[i], "CALLS") == 0) {
-            trace_includes_calls = true;
-            break;
-        }
-    }
     /* include_overrides: the possible callees of the outbound rows this page
      * requests, computed once. They are optional output: under the byte
      * ceiling they yield before every other field and every graph row. */
@@ -11306,10 +11937,12 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         trace_possibles_for_page(store, nodes, node_count, &tr_out, out_start, requested_out_len,
                                  include_tests, &possibles);
     }
-    bool unresolved_out = false;
-    bool unresolved_in = false;
+    trace_leg_coverage_t unresolved_out = {0};
+    trace_leg_coverage_t unresolved_in = {0};
     trace_coverage_scope_t coverage_scope = {.roots = nodes,
                                              .root_count = node_count,
+                                             .inbound_roots = inbound_roots.nodes,
+                                             .inbound_root_count = inbound_roots.count,
                                              .outbound = &tr_out,
                                              .inbound = &tr_in,
                                              .include_tests = include_tests,
@@ -11318,8 +11951,28 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     trace_call_coverage(store, project, &coverage_scope, trace_includes_calls, &unresolved_out,
                         &unresolved_in);
     trace_recursion_t recursion = trace_recursion_metadata(nodes, node_count);
-    const char *out_relation = unresolved_out ? "unknown" : (tr_out.truncated ? "gte" : "eq");
-    const char *in_relation = unresolved_in ? "unknown" : (tr_in.truncated ? "gte" : "eq");
+    const char *out_relation =
+        unresolved_out.unknown ? "unknown" : (tr_out.truncated ? "gte" : "eq");
+    const char *in_relation = unresolved_in.unknown ? "unknown" : (tr_in.truncated ? "gte" : "eq");
+
+    /* Unresolved inbound references by leaf name; fetched once, reused across
+     * budget re-renders, freed at trace_output_ready. */
+    cbm_unresolved_call_t *unres_rows = NULL;
+    int unres_count = 0;
+    int unres_total = 0;
+    bool unres_fetched = false;
+    if (do_inbound && trace_includes_calls && (include_unresolved || tr_in.visited_count == 0)) {
+        const char *leaf = nodes[0].name ? nodes[0].name : func_name;
+        int cap = include_unresolved ? (trace_limit < 50 ? trace_limit : 50) : 0;
+        unres_fetched = cbm_store_unresolved_calls_by_leaf(
+                            store, project, leaf, include_tests, unres_offset, cap, &unres_rows,
+                            &unres_count, &unres_total) == CBM_STORE_OK;
+    }
+    bool unres_classified = false;
+    for (int i = 0; i < unres_count; i++) {
+        unres_classified |= unres_rows[i].classification != NULL;
+    }
+    int unres_visible = unres_count;
 
 render_trace_output:;
     int rows_left = row_target;
@@ -11370,8 +12023,11 @@ render_trace_output:;
     view_in.visited_count = in_len;
     trace_edge_context_t out_edge_ctx = {
         .full = &tr_out, .roots = nodes, .root_count = node_count, .inbound = false};
-    trace_edge_context_t in_edge_ctx = {
-        .full = &tr_in, .roots = nodes, .root_count = node_count, .inbound = true};
+    trace_edge_context_t in_edge_ctx = {.full = &tr_in,
+                                        .roots = inbound_roots.nodes,
+                                        .root_count = inbound_roots.count,
+                                        .inbound = true,
+                                        .name_resolution = rust_inbound};
 
     /* Totals must count what the caller can actually enumerate: when
      * include_tests=false the tables hide test-file rows, so raw
@@ -11380,16 +12036,17 @@ render_trace_output:;
      * the tool). Count with the same filter the emitters apply. */
     int out_total = 0;
     for (int i = 0; i < tr_out.visited_count; i++) {
-        if (include_tests || !is_test_file(tr_out.visited[i].node.file_path)) {
+        if (include_tests || !trace_node_is_test(&tr_out.visited[i].node)) {
             out_total++;
         }
     }
     int in_total = 0;
     for (int i = 0; i < tr_in.visited_count; i++) {
-        if (include_tests || !is_test_file(tr_in.visited[i].node.file_path)) {
+        if (include_tests || !trace_node_is_test(&tr_in.visited[i].node)) {
             in_total++;
         }
     }
+    bool unres_more = include_unresolved && unres_visible < unres_total - unres_offset;
 
     free(json);
     json = NULL;
@@ -11411,6 +12068,7 @@ render_trace_output:;
         if (do_outbound) {
             cbm_tree_scalar_int(&sb, "callees_total", out_total);
             cbm_tree_scalar_str(&sb, "callees_total_relation", out_relation);
+            trace_coverage_tree(&sb, &unresolved_out, false);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callees", &view_out, render_risk, include_tests,
                                   render_data_flow, render_evidence, &out_edge_ctx);
@@ -11431,12 +12089,47 @@ render_trace_output:;
         if (do_inbound) {
             cbm_tree_scalar_int(&sb, "callers_total", in_total);
             cbm_tree_scalar_str(&sb, "callers_total_relation", in_relation);
+            trace_coverage_tree(&sb, &unresolved_in, true);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callers", &view_in, render_risk, include_tests,
                                   render_data_flow, render_evidence, &in_edge_ctx);
             } else {
                 bfs_to_adaptive_tree_table(&sb, "callers", &view_in, include_tests, render_evidence,
                                            &in_edge_ctx);
+            }
+            if (unres_fetched && (include_unresolved || in_total == 0)) {
+                cbm_tree_scalar_int(&sb, "unresolved_callers_total", unres_total);
+                if (unres_visible > 0) {
+                    const char *ucols[] = {"caller",   "file",   "line",          "start_byte",
+                                           "end_byte", "reason", "classification"};
+                    cbm_tree_table_header(&sb, "unresolved_callers", unres_visible, ucols,
+                                          unres_classified ? 7 : 6);
+                    for (int i = 0; i < unres_visible; i++) {
+                        cbm_tree_row_begin(&sb);
+                        cbm_tree_cell_str(&sb, unres_rows[i].caller_qn, true);
+                        cbm_tree_cell_str(&sb, unres_rows[i].rel_path, false);
+                        cbm_tree_cell_int(&sb, unres_rows[i].line, false);
+                        cbm_tree_cell_int(&sb, unres_rows[i].start_byte, false);
+                        cbm_tree_cell_int(&sb, unres_rows[i].end_byte, false);
+                        cbm_tree_cell_str(&sb, unres_rows[i].reason, false);
+                        if (unres_classified) {
+                            const char *classification = unres_rows[i].classification;
+                            cbm_tree_cell_str(&sb, classification ? classification : "-", false);
+                        }
+                    }
+                } else if (!include_unresolved && unres_total > 0) {
+                    cbm_tree_scalar_str(&sb, "unresolved_callers_hint",
+                                        "call sites name this function but did not resolve; "
+                                        "pass include_unresolved=true to list them");
+                }
+                if (unres_more) {
+                    cbm_tree_scalar_int(&sb, "unresolved_callers_next_offset",
+                                        unres_offset + unres_visible);
+                    if (unres_visible == 0) {
+                        cbm_tree_scalar_bool(&sb, "unresolved_callers_requires_higher_budget",
+                                             true);
+                    }
+                }
             }
         }
         if (trace_truncated) {
@@ -11501,6 +12194,7 @@ render_trace_output:;
         if (do_outbound) {
             yyjson_mut_obj_add_int(doc, root, "callees_total", out_total);
             yyjson_mut_obj_add_str(doc, root, "callees_total_relation", out_relation);
+            trace_coverage_json(doc, root, &unresolved_out, false);
             yyjson_mut_obj_add_val(
                 doc, root, "callees",
                 bfs_to_tree_json(doc, &view_out, risk_labels && emit_optional_fields, include_tests,
@@ -11520,11 +12214,45 @@ render_trace_output:;
         if (do_inbound) {
             yyjson_mut_obj_add_int(doc, root, "callers_total", in_total);
             yyjson_mut_obj_add_str(doc, root, "callers_total_relation", in_relation);
+            trace_coverage_json(doc, root, &unresolved_in, true);
             yyjson_mut_obj_add_val(
                 doc, root, "callers",
                 bfs_to_tree_json(doc, &view_in, risk_labels && emit_optional_fields, include_tests,
                                  data_flow && emit_optional_fields,
                                  include_evidence && emit_optional_fields, &in_edge_ctx));
+            if (unres_fetched && (include_unresolved || in_total == 0)) {
+                yyjson_mut_obj_add_int(doc, root, "unresolved_callers_total", unres_total);
+                if (unres_visible > 0) {
+                    yyjson_mut_val *uarr = yyjson_mut_arr(doc);
+                    for (int i = 0; i < unres_visible; i++) {
+                        yyjson_mut_val *uobj = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, uobj, "caller", unres_rows[i].caller_qn);
+                        yyjson_mut_obj_add_str(doc, uobj, "file", unres_rows[i].rel_path);
+                        yyjson_mut_obj_add_int(doc, uobj, "line", unres_rows[i].line);
+                        yyjson_mut_obj_add_uint(doc, uobj, "start_byte", unres_rows[i].start_byte);
+                        yyjson_mut_obj_add_uint(doc, uobj, "end_byte", unres_rows[i].end_byte);
+                        yyjson_mut_obj_add_str(doc, uobj, "reason", unres_rows[i].reason);
+                        if (unres_rows[i].classification) {
+                            yyjson_mut_obj_add_str(doc, uobj, "classification",
+                                                   unres_rows[i].classification);
+                        }
+                        yyjson_mut_arr_add_val(uarr, uobj);
+                    }
+                    yyjson_mut_obj_add_val(doc, root, "unresolved_callers", uarr);
+                } else if (!include_unresolved && unres_total > 0) {
+                    yyjson_mut_obj_add_str(doc, root, "unresolved_callers_hint",
+                                           "call sites name this function but did not resolve; "
+                                           "pass include_unresolved=true to list them");
+                }
+                if (unres_more) {
+                    yyjson_mut_obj_add_int(doc, root, "unresolved_callers_next_offset",
+                                           unres_offset + unres_visible);
+                    if (unres_visible == 0) {
+                        yyjson_mut_obj_add_bool(doc, root,
+                                                "unresolved_callers_requires_higher_budget", true);
+                    }
+                }
+            }
         }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
@@ -11575,6 +12303,10 @@ render_trace_output:;
         if (emit_optional_fields) {
             emit_optional_fields = false;
             optional_fields_omitted = true;
+            goto render_trace_output;
+        }
+        if (unres_visible > 0) {
+            unres_visible /= 2;
             goto render_trace_output;
         }
         if (row_target <= 1 || requested_page_rows == 0) {
@@ -11686,7 +12418,9 @@ trace_output_ready:
     if (do_inbound) {
         cbm_store_traverse_free(&tr_in);
     }
+    cbm_store_unresolved_calls_free(unres_rows, unres_count);
 
+    trace_inbound_roots_free(&inbound_roots);
     cbm_store_free_nodes(nodes, node_count);
     free(func_name);
     free(project);
